@@ -1,0 +1,102 @@
+name: Security Scan
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [main]
+
+jobs:
+  # 1. SAST - Análise estática focada em TypeScript / React / React Native
+  sast-semgrep:
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Semgrep (JS/TS/React)
+        uses: semgrep/semgrep-action@v1
+        env:
+          SEMGREP_RULES: >-
+            p/security-audit
+            p/secrets
+            p/owasp-top-ten
+            p/javascript
+            p/typescript
+            p/react
+        with:
+          generateSarif: "1"
+        continue-on-error: true
+
+      - name: Check if Semgrep SARIF file exists
+        id: check-semgrep-sarif
+        run: |
+          if [ -f "semgrep.sarif" ] && [ -s "semgrep.sarif" ]; then
+            echo "sarif-exists=true" >> $GITHUB_OUTPUT
+          else
+            echo "sarif-exists=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Upload SARIF to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: steps.check-semgrep-sarif.outputs.sarif-exists == 'true'
+        with:
+          sarif_file: semgrep.sarif
+          category: sast-semgrep
+
+  # 2. Secrets Scanning - Detecta chaves/tokens vazados no histórico Git
+  secrets-scan:
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: false
+
+  # 3. SCA - Audita dependências do package-lock.json e configs do Expo
+  dependency-and-config-scan:
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Trivy Filesystem & Dependency Scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          scanners: 'vuln,misconfig,secret'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+        continue-on-error: true
+
+      - name: Check if Trivy SARIF file exists
+        id: check-trivy-sarif
+        run: |
+          if [ -f "trivy-results.sarif" ] && [ -s "trivy-results.sarif" ]; then
+            echo "sarif-exists=true" >> $GITHUB_OUTPUT
+          else
+            echo "sarif-exists=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Upload Trivy results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: steps.check-trivy-sarif.outputs.sarif-exists == 'true'
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-sca
