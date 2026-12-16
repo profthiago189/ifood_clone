@@ -69,6 +69,7 @@ jobs:
   dependency-and-config-scan:
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       security-events: write
       contents: read
     steps:
@@ -95,7 +96,7 @@ jobs:
           fi
 
       - name: Upload Trivy results to GitHub Security tab
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         if: steps.check-trivy-sarif.outputs.sarif-exists == 'true'
         with:
           sarif_file: trivy-results.sarif
