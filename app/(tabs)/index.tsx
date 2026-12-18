@@ -2,9 +2,11 @@ import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useCallback, useMemo, useState } from 'react';
 import {
+  ActivityIndicator,
   FlatList,
   Keyboard,
   Pressable,
+  RefreshControl,
   StyleSheet,
   Text,
   TextInput,
@@ -15,9 +17,10 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ALL_CATEGORIES_ID, CategoryList } from '@/components/CategoryList';
 import { ProductCard } from '@/components/ProductCard';
+import { store } from '@/constants/store';
 import { colors } from '@/constants/theme';
 import { useCart } from '@/context/CartContext';
-import { categories, products, store } from '@/data/mockData';
+import { useCatalog } from '@/hooks/useCatalog';
 import type { Product } from '@/types/catalog';
 import { formatCurrency, formatPrepTime, normalizeText } from '@/utils/format';
 
@@ -25,17 +28,32 @@ export default function HomeScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const { totalItems } = useCart();
+  const { categories, products, loading, refreshing, error, hasLoaded, refresh, retry } = useCatalog();
 
   const [query, setQuery] = useState('');
   const [selectedCategoryId, setSelectedCategoryId] = useState(ALL_CATEGORIES_ID);
+
+  const isInitialLoading = loading && !hasLoaded;
+
+  /** Só exibe categorias que têm produtos disponíveis (pausar todos os itens de uma categoria a esconde). */
+  const visibleCategories = useMemo(
+    () => categories.filter((category) => products.some((product) => product.categoryId === category.id)),
+    [categories, products]
+  );
+
+  /** Se a categoria selecionada sumiu após uma atualização, volta para "Todos". */
+  const activeCategoryId =
+    selectedCategoryId === ALL_CATEGORIES_ID ||
+    visibleCategories.some((category) => category.id === selectedCategoryId)
+      ? selectedCategoryId
+      : ALL_CATEGORIES_ID;
 
   /** Filtra por categoria e por texto (nome ou descrição), ignorando acentos e maiúsculas. */
   const filteredProducts = useMemo(() => {
     const normalizedQuery = normalizeText(query);
 
     return products.filter((product) => {
-      const matchesCategory =
-        selectedCategoryId === ALL_CATEGORIES_ID || product.categoryId === selectedCategoryId;
+      const matchesCategory = activeCategoryId === ALL_CATEGORIES_ID || product.categoryId === activeCategoryId;
       if (!matchesCategory) return false;
       if (normalizedQuery.length === 0) return true;
 
@@ -44,7 +62,7 @@ export default function HomeScreen() {
         normalizeText(product.description).includes(normalizedQuery)
       );
     });
-  }, [query, selectedCategoryId]);
+  }, [products, query, activeCategoryId]);
 
   /** Abre a tela de detalhes, onde o cliente escolhe adicionais, observações e quantidade. */
   const handleProductPress = useCallback(
@@ -59,7 +77,7 @@ export default function HomeScreen() {
     [handleProductPress]
   );
 
-  const hasActiveFilter = query.trim().length > 0 || selectedCategoryId !== ALL_CATEGORIES_ID;
+  const hasActiveFilter = query.trim().length > 0 || activeCategoryId !== ALL_CATEGORIES_ID;
 
   const clearFilters = () => {
     setQuery('');
@@ -89,7 +107,7 @@ export default function HomeScreen() {
         </View>
 
         <Pressable
-          onPress={() => router.navigate('/cart')}
+          onPress={() => router.push('/carrinho')}
           hitSlop={8}
           style={styles.cartButton}
           accessibilityRole="button"
@@ -134,49 +152,96 @@ export default function HomeScreen() {
       {/* Filtro por categoria */}
       <View style={styles.categories}>
         <CategoryList
-          categories={categories}
-          selectedCategoryId={selectedCategoryId}
+          categories={visibleCategories}
+          selectedCategoryId={activeCategoryId}
           onSelectCategory={setSelectedCategoryId}
         />
       </View>
 
       {/* Listagem */}
-      <FlatList
-        data={filteredProducts}
-        keyExtractor={(item) => item.id}
-        renderItem={renderItem}
-        keyboardShouldPersistTaps="handled"
-        keyboardDismissMode="on-drag"
-        showsVerticalScrollIndicator={false}
-        contentContainerStyle={[
-          filteredProducts.length === 0 ? styles.emptyContainer : undefined,
-          { paddingBottom: 24 },
-        ]}
-        ListHeaderComponent={
-          filteredProducts.length > 0 ? (
-            <Text style={styles.resultsTitle}>
-              {hasActiveFilter
-                ? `${filteredProducts.length} ${filteredProducts.length === 1 ? 'resultado' : 'resultados'}`
-                : 'Cardápio'}
-            </Text>
-          ) : undefined
-        }
-        ListEmptyComponent={
-          <View style={styles.empty}>
-            <Ionicons name="search-outline" size={48} color={colors.textMuted} />
-            <Text style={styles.emptyTitle}>Nenhum produto encontrado</Text>
-            <Text style={styles.emptyText}>Tente outro termo ou escolha outra categoria.</Text>
-            <Pressable
-              onPress={clearFilters}
-              style={styles.emptyButton}
-              accessibilityRole="button"
-              accessibilityLabel="Limpar filtros"
-            >
-              <Text style={styles.emptyButtonText}>Limpar filtros</Text>
-            </Pressable>
-          </View>
-        }
-      />
+      {isInitialLoading ? (
+        <View style={styles.loading}>
+          <ActivityIndicator size="large" color={colors.primary} />
+          <Text style={styles.loadingText}>Carregando cardápio...</Text>
+        </View>
+      ) : (
+        <FlatList
+          data={filteredProducts}
+          keyExtractor={(item) => item.id}
+          renderItem={renderItem}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+          showsVerticalScrollIndicator={false}
+          refreshControl={
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={refresh}
+              tintColor={colors.primary}
+              colors={[colors.primary]}
+            />
+          }
+          contentContainerStyle={[
+            filteredProducts.length === 0 ? styles.emptyContainer : undefined,
+            { paddingBottom: 24 },
+          ]}
+          ListHeaderComponent={
+            <>
+              {error && hasLoaded ? (
+                <View style={styles.banner}>
+                  <Ionicons name="cloud-offline-outline" size={18} color={colors.primary} />
+                  <Text style={styles.bannerText}>
+                    Não foi possível atualizar. Exibindo a última versão do cardápio.
+                  </Text>
+                </View>
+              ) : null}
+              {filteredProducts.length > 0 ? (
+                <Text style={styles.resultsTitle}>
+                  {hasActiveFilter
+                    ? `${filteredProducts.length} ${filteredProducts.length === 1 ? 'resultado' : 'resultados'}`
+                    : 'Cardápio'}
+                </Text>
+              ) : null}
+            </>
+          }
+          ListEmptyComponent={
+            error && !hasLoaded ? (
+              <View style={styles.empty}>
+                <Ionicons name="cloud-offline-outline" size={48} color={colors.textMuted} />
+                <Text style={styles.emptyTitle}>Cardápio indisponível</Text>
+                <Text style={styles.emptyText}>{error}</Text>
+                <Pressable
+                  onPress={retry}
+                  style={styles.emptyButton}
+                  accessibilityRole="button"
+                  accessibilityLabel="Tentar novamente"
+                >
+                  <Text style={styles.emptyButtonText}>Tentar novamente</Text>
+                </Pressable>
+              </View>
+            ) : products.length === 0 ? (
+              <View style={styles.empty}>
+                <Ionicons name="restaurant-outline" size={48} color={colors.textMuted} />
+                <Text style={styles.emptyTitle}>Nenhum produto disponível agora</Text>
+                <Text style={styles.emptyText}>Puxe a tela para baixo para atualizar o cardápio.</Text>
+              </View>
+            ) : (
+              <View style={styles.empty}>
+                <Ionicons name="search-outline" size={48} color={colors.textMuted} />
+                <Text style={styles.emptyTitle}>Nenhum produto encontrado</Text>
+                <Text style={styles.emptyText}>Tente outro termo ou escolha outra categoria.</Text>
+                <Pressable
+                  onPress={clearFilters}
+                  style={styles.emptyButton}
+                  accessibilityRole="button"
+                  accessibilityLabel="Limpar filtros"
+                >
+                  <Text style={styles.emptyButtonText}>Limpar filtros</Text>
+                </Pressable>
+              </View>
+            )
+          }
+        />
+      )}
     </View>
   );
 }
@@ -310,5 +375,31 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '700',
     color: colors.background,
+  },
+  loading: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 12,
+  },
+  loadingText: {
+    fontSize: 14,
+    color: colors.textMuted,
+  },
+  banner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginHorizontal: 16,
+    marginBottom: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 10,
+    backgroundColor: colors.primarySoft,
+  },
+  bannerText: {
+    flex: 1,
+    fontSize: 13,
+    color: colors.text,
   },
 });

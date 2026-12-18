@@ -1,0 +1,794 @@
+import { Ionicons } from '@expo/vector-icons';
+import { useRouter } from 'expo-router';
+import { useRef, useState, type ComponentProps, type ComponentRef, type Ref } from 'react';
+import {
+    Alert,
+    KeyboardAvoidingView,
+    Linking,
+    Platform,
+    Pressable,
+    ScrollView,
+    StyleSheet,
+    Switch,
+    Text,
+    TextInput,
+    View,
+    type LayoutChangeEvent,
+    type TextInputProps,
+} from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+
+import { QuantityStepper } from '@/components/QuantityStepper';
+import { STORE_WHATSAPP_NUMBER } from '@/constants/config';
+import { store } from '@/constants/store';
+import { colors } from '@/constants/theme';
+import { useCart } from '@/context/CartContext';
+import type { DeliveryInfo, PaymentMethod } from '@/types/order';
+import { formatCurrency } from '@/utils/format';
+import { buildOrderMessage, buildWhatsAppUrl } from '@/utils/order';
+
+type IconName = ComponentProps<typeof Ionicons>['name'];
+
+/**
+ * Tipos das instâncias (refs) derivados dos próprios componentes. Nas versões recentes do React Native
+ * `ScrollView` e `TextInput` não são mais classes, então `useRef<ScrollView>` deixou de funcionar.
+ */
+type ScrollViewHandle = ComponentRef<typeof ScrollView>;
+type TextInputHandle = ComponentRef<typeof TextInput>;
+
+interface PaymentOption {
+  method: PaymentMethod;
+  label: string;
+  hint: string;
+  icon: IconName;
+}
+
+const paymentOptions: PaymentOption[] = [
+  { method: 'pix', label: 'Pix', hint: 'A chave é enviada pelo WhatsApp', icon: 'qr-code-outline' },
+  { method: 'credit_card', label: 'Cartão de crédito', hint: 'Maquininha na entrega', icon: 'card-outline' },
+  { method: 'cash', label: 'Dinheiro', hint: 'Pagamento na entrega', icon: 'cash-outline' },
+];
+
+type FormErrors = Partial<Record<keyof DeliveryInfo | 'paymentMethod' | 'changeFor', string>>;
+
+const emptyDelivery: DeliveryInfo = {
+  customerName: '',
+  street: '',
+  number: '',
+  neighborhood: '',
+  complement: '',
+};
+
+/** Converte "50", "50,00" ou "R$ 50,00" em número; retorna NaN se não for um valor válido. */
+function parseMoney(text: string): number {
+  const cleaned = text.replace(/[^\d,.]/g, '').replace(/\./g, '').replace(',', '.');
+  return cleaned === '' ? NaN : Number(cleaned);
+}
+
+export default function CartScreen() {
+  const insets = useSafeAreaInsets();
+  const router = useRouter();
+  const { items, subtotal, deliveryFee, total, updateQuantity, clearCart } = useCart();
+
+  const [delivery, setDelivery] = useState<DeliveryInfo>(emptyDelivery);
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod | null>(null);
+  const [changeText, setChangeText] = useState('');
+  const [clearAfterSend, setClearAfterSend] = useState(true);
+  const [errors, setErrors] = useState<FormErrors>({});
+  const [sending, setSending] = useState(false);
+
+  const scrollRef = useRef<ScrollViewHandle>(null);
+  const sectionY = useRef({ delivery: 0, payment: 0 });
+  const streetRef = useRef<TextInputHandle>(null);
+  const numberRef = useRef<TextInputHandle>(null);
+  const neighborhoodRef = useRef<TextInputHandle>(null);
+  const complementRef = useRef<TextInputHandle>(null);
+
+  const belowMinimum = subtotal < store.minimumOrder;
+  const isCash = paymentMethod === 'cash';
+
+  const updateField = (field: keyof DeliveryInfo, value: string) => {
+    setDelivery((current) => ({ ...current, [field]: value }));
+    setErrors((current) => ({ ...current, [field]: undefined }));
+  };
+
+  const selectPayment = (method: PaymentMethod) => {
+    setPaymentMethod(method);
+    setErrors((current) => ({ ...current, paymentMethod: undefined, changeFor: undefined }));
+    if (method !== 'cash') setChangeText('');
+  };
+
+  const handleClearCart = () => {
+    Alert.alert('Esvaziar carrinho', 'Deseja remover todos os itens do carrinho?', [
+      { text: 'Cancelar', style: 'cancel' },
+      { text: 'Esvaziar', style: 'destructive', onPress: clearCart },
+    ]);
+  };
+
+  /** Valida os campos obrigatórios e devolve os erros encontrados e o valor do troco (se houver). */
+  const validate = (): { errors: FormErrors; changeFor?: number } => {
+    const found: FormErrors = {};
+
+    if (delivery.customerName.trim().length < 2) found.customerName = 'Informe seu nome.';
+    if (delivery.street.trim().length === 0) found.street = 'Informe a rua.';
+    if (delivery.number.trim().length === 0) found.number = 'Informe o número (ou S/N).';
+    if (delivery.neighborhood.trim().length === 0) found.neighborhood = 'Informe o bairro.';
+    if (paymentMethod === null) found.paymentMethod = 'Escolha a forma de pagamento.';
+
+    let changeFor: number | undefined;
+    if (isCash && changeText.trim().length > 0) {
+      const parsed = parseMoney(changeText);
+      if (Number.isNaN(parsed) || parsed <= 0) {
+        found.changeFor = 'Digite um valor válido.';
+      } else if (parsed < total) {
+        found.changeFor = `O valor precisa ser maior ou igual ao total (${formatCurrency(total)}).`;
+      } else {
+        changeFor = parsed;
+      }
+    }
+
+    return { errors: found, changeFor };
+  };
+
+  const handleSubmit = async () => {
+    if (sending || items.length === 0 || belowMinimum) return;
+
+    const result = validate();
+    setErrors(result.errors);
+
+    const deliveryFields: (keyof DeliveryInfo)[] = ['customerName', 'street', 'number', 'neighborhood'];
+    if (deliveryFields.some((field) => result.errors[field])) {
+      scrollRef.current?.scrollTo({ y: Math.max(sectionY.current.delivery - 8, 0), animated: true });
+      return;
+    }
+    if (result.errors.paymentMethod || result.errors.changeFor || paymentMethod === null) {
+      scrollRef.current?.scrollTo({ y: Math.max(sectionY.current.payment - 8, 0), animated: true });
+      return;
+    }
+
+    const message = buildOrderMessage(
+      {
+        items,
+        delivery: {
+          customerName: delivery.customerName.trim(),
+          street: delivery.street.trim(),
+          number: delivery.number.trim(),
+          neighborhood: delivery.neighborhood.trim(),
+          complement: delivery.complement.trim(),
+        },
+        paymentMethod,
+        changeFor: result.changeFor,
+        subtotal,
+        deliveryFee,
+        total,
+      },
+      store.name
+    );
+
+    setSending(true);
+    try {
+      await Linking.openURL(buildWhatsAppUrl(STORE_WHATSAPP_NUMBER, message));
+
+      // Só limpa depois que o WhatsApp foi aberto com sucesso, para não perder o pedido em caso de erro.
+      if (clearAfterSend) {
+        clearCart();
+        router.navigate('/');
+      }
+    } catch {
+      Alert.alert(
+        'Não foi possível abrir o WhatsApp',
+        'Verifique se o WhatsApp está instalado e tente novamente. Seu carrinho foi mantido.'
+      );
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const onSectionLayout = (key: 'delivery' | 'payment') => (event: LayoutChangeEvent) => {
+    sectionY.current[key] = event.nativeEvent.layout.y;
+  };
+
+  /* ------------------------------------------- Estado vazio ------------------------------------------ */
+
+  if (items.length === 0) {
+    return (
+      <View style={[styles.container, { paddingTop: insets.top }]}>
+        <Header onBack={() => router.back()} />
+        <View style={styles.empty}>
+          <View style={styles.emptyIcon}>
+            <Ionicons name="bag-handle-outline" size={44} color={colors.primary} />
+          </View>
+          <Text style={styles.emptyTitle}>Seu carrinho está vazio</Text>
+          <Text style={styles.emptyText}>
+            Que tal dar uma olhada no cardápio? Os itens que você escolher aparecem aqui.
+          </Text>
+          <Pressable
+            onPress={() => router.navigate('/')}
+            style={styles.emptyButton}
+            accessibilityRole="button"
+            accessibilityLabel="Voltar ao cardápio"
+          >
+            <Text style={styles.emptyButtonText}>Voltar ao cardápio</Text>
+          </Pressable>
+        </View>
+      </View>
+    );
+  }
+
+  /* ------------------------------------------------ Carrinho ----------------------------------------- */
+
+  return (
+    <KeyboardAvoidingView
+      style={[styles.container, { paddingTop: insets.top }]}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+    >
+      <Header onBack={() => router.back()} onClear={handleClearCart} />
+
+      <ScrollView
+        ref={scrollRef}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={styles.scrollContent}
+      >
+        {/* Itens */}
+        <Text style={styles.sectionTitle}>Seus itens</Text>
+        {items.map((item) => (
+          <View key={item.id} style={styles.itemRow}>
+            <View style={styles.itemInfo}>
+              <Text style={styles.itemName}>{item.product.name}</Text>
+              {item.selectedOptions.length > 0 ? (
+                <Text style={styles.itemDetail}>
+                  {item.selectedOptions
+                    .map((option) =>
+                      option.price > 0 ? `${option.name} (+${formatCurrency(option.price)})` : option.name
+                    )
+                    .join(', ')}
+                </Text>
+              ) : null}
+              {item.notes ? <Text style={styles.itemDetail}>Obs.: {item.notes}</Text> : null}
+              <Text style={styles.itemPrice}>{formatCurrency(item.totalPrice)}</Text>
+            </View>
+            <QuantityStepper
+              value={item.quantity}
+              onChange={(quantity) => updateQuantity(item.id, quantity)}
+              removable
+            />
+          </View>
+        ))}
+
+        <Pressable
+          onPress={() => router.navigate('/')}
+          style={styles.addMore}
+          accessibilityRole="button"
+          accessibilityLabel="Adicionar mais itens"
+        >
+          <Ionicons name="add-circle-outline" size={20} color={colors.primary} />
+          <Text style={styles.addMoreText}>Adicionar mais itens</Text>
+        </Pressable>
+
+        {/* Dados de entrega */}
+        <View onLayout={onSectionLayout('delivery')} style={styles.section}>
+          <Text style={styles.sectionTitle}>Dados de entrega</Text>
+
+          <Field
+            label="Nome"
+            required
+            value={delivery.customerName}
+            onChangeText={(text) => updateField('customerName', text)}
+            error={errors.customerName}
+            placeholder="Como podemos te chamar?"
+            autoCapitalize="words"
+            autoComplete="name"
+            textContentType="name"
+            returnKeyType="next"
+            onSubmitEditing={() => streetRef.current?.focus()}
+            blurOnSubmit={false}
+          />
+
+          <Field
+            label="Rua"
+            required
+            inputRef={streetRef}
+            value={delivery.street}
+            onChangeText={(text) => updateField('street', text)}
+            error={errors.street}
+            placeholder="Nome da rua ou avenida"
+            autoCapitalize="words"
+            textContentType="streetAddressLine1"
+            returnKeyType="next"
+            onSubmitEditing={() => numberRef.current?.focus()}
+            blurOnSubmit={false}
+          />
+
+          <View style={styles.twoColumns}>
+            <View style={styles.columnSmall}>
+              <Field
+                label="Número"
+                required
+                inputRef={numberRef}
+                value={delivery.number}
+                onChangeText={(text) => updateField('number', text)}
+                error={errors.number}
+                placeholder="Ex.: 120"
+                autoCapitalize="characters"
+                returnKeyType="next"
+                onSubmitEditing={() => neighborhoodRef.current?.focus()}
+                blurOnSubmit={false}
+              />
+            </View>
+            <View style={styles.columnLarge}>
+              <Field
+                label="Bairro"
+                required
+                inputRef={neighborhoodRef}
+                value={delivery.neighborhood}
+                onChangeText={(text) => updateField('neighborhood', text)}
+                error={errors.neighborhood}
+                placeholder="Seu bairro"
+                autoCapitalize="words"
+                returnKeyType="next"
+                onSubmitEditing={() => complementRef.current?.focus()}
+                blurOnSubmit={false}
+              />
+            </View>
+          </View>
+
+          <Field
+            label="Complemento"
+            inputRef={complementRef}
+            value={delivery.complement}
+            onChangeText={(text) => updateField('complement', text)}
+            placeholder="Apto, bloco, ponto de referência (opcional)"
+            autoCapitalize="sentences"
+            textContentType="streetAddressLine2"
+            returnKeyType="done"
+          />
+        </View>
+
+        {/* Forma de pagamento */}
+        <View onLayout={onSectionLayout('payment')} style={styles.section}>
+          <Text style={styles.sectionTitle}>
+            Forma de pagamento <Text style={styles.requiredMark}>*</Text>
+          </Text>
+
+          {paymentOptions.map((option) => {
+            const isSelected = paymentMethod === option.method;
+            return (
+              <Pressable
+                key={option.method}
+                onPress={() => selectPayment(option.method)}
+                accessibilityRole="radio"
+                accessibilityState={{ checked: isSelected }}
+                style={[styles.paymentRow, isSelected && styles.paymentRowSelected]}
+              >
+                <Ionicons name={option.icon} size={24} color={isSelected ? colors.primary : colors.textMuted} />
+                <View style={styles.paymentTexts}>
+                  <Text style={styles.paymentLabel}>{option.label}</Text>
+                  <Text style={styles.paymentHint}>{option.hint}</Text>
+                </View>
+                <Ionicons
+                  name={isSelected ? 'radio-button-on' : 'radio-button-off'}
+                  size={24}
+                  color={isSelected ? colors.primary : colors.textMuted}
+                />
+              </Pressable>
+            );
+          })}
+          {errors.paymentMethod ? <Text style={styles.errorText}>{errors.paymentMethod}</Text> : null}
+
+          {/* Troco: o campo só fica habilitado quando o pagamento é em dinheiro */}
+          <Field
+            label="Troco para quanto?"
+            value={changeText}
+            onChangeText={(text) => {
+              setChangeText(text);
+              setErrors((current) => ({ ...current, changeFor: undefined }));
+            }}
+            editable={isCash}
+            error={errors.changeFor}
+            placeholder={isCash ? 'Opcional. Ex.: 50,00' : 'Disponível ao escolher Dinheiro'}
+            keyboardType="decimal-pad"
+            returnKeyType="done"
+          />
+        </View>
+
+        {/* Resumo financeiro */}
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>Resumo</Text>
+          <View style={styles.summaryRow}>
+            <Text style={styles.summaryLabel}>Subtotal</Text>
+            <Text style={styles.summaryValue}>{formatCurrency(subtotal)}</Text>
+          </View>
+          <View style={styles.summaryRow}>
+            <Text style={styles.summaryLabel}>Taxa de entrega</Text>
+            <Text style={styles.summaryValue}>{formatCurrency(deliveryFee)}</Text>
+          </View>
+          <View style={[styles.summaryRow, styles.totalRow]}>
+            <Text style={styles.totalLabel}>Total</Text>
+            <Text style={styles.totalValue}>{formatCurrency(total)}</Text>
+          </View>
+
+          {belowMinimum ? (
+            <Text style={styles.errorText}>
+              O pedido mínimo é de {formatCurrency(store.minimumOrder)} em itens. Faltam{' '}
+              {formatCurrency(store.minimumOrder - subtotal)}.
+            </Text>
+          ) : null}
+
+          <View style={styles.clearOption}>
+            <View style={styles.clearTexts}>
+              <Text style={styles.clearTitle}>Limpar carrinho após o envio</Text>
+              <Text style={styles.clearHint}>Esvazia o carrinho assim que o WhatsApp for aberto.</Text>
+            </View>
+            <Switch
+              value={clearAfterSend}
+              onValueChange={setClearAfterSend}
+              trackColor={{ false: colors.border, true: colors.primary }}
+              thumbColor={colors.background}
+              accessibilityLabel="Limpar carrinho após o envio"
+            />
+          </View>
+        </View>
+      </ScrollView>
+
+      {/* Rodapé fixo */}
+      <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, 12) }]}>
+        <Pressable
+          onPress={handleSubmit}
+          disabled={sending || belowMinimum}
+          accessibilityRole="button"
+          accessibilityState={{ disabled: sending || belowMinimum }}
+          accessibilityLabel={`Enviar pedido pelo WhatsApp, total ${formatCurrency(total)}`}
+          style={({ pressed }) => [
+            styles.submitButton,
+            (sending || belowMinimum) && styles.submitDisabled,
+            pressed && styles.submitPressed,
+          ]}
+        >
+          <View style={styles.submitLeft}>
+            <Ionicons name="logo-whatsapp" size={22} color={colors.background} />
+            <Text style={styles.submitText}>{sending ? 'Abrindo WhatsApp...' : 'Enviar pedido'}</Text>
+          </View>
+          <Text style={styles.submitText}>{formatCurrency(total)}</Text>
+        </Pressable>
+      </View>
+    </KeyboardAvoidingView>
+  );
+}
+
+/* ----------------------------------------------- Cabeçalho ---------------------------------------------- */
+
+function Header({ onBack, onClear }: { onBack: () => void; onClear?: () => void }) {
+  return (
+    <View style={styles.header}>
+      <Pressable
+        onPress={onBack}
+        hitSlop={8}
+        style={styles.backButton}
+        accessibilityRole="button"
+        accessibilityLabel="Voltar"
+      >
+        <Ionicons name="arrow-back" size={22} color={colors.text} />
+      </Pressable>
+      <Text style={styles.headerTitle}>Carrinho</Text>
+      {onClear ? (
+        <Pressable onPress={onClear} hitSlop={8} accessibilityRole="button" accessibilityLabel="Esvaziar carrinho">
+          <Text style={styles.headerAction}>Esvaziar</Text>
+        </Pressable>
+      ) : (
+        <View style={styles.headerSpacer} />
+      )}
+    </View>
+  );
+}
+
+/* ------------------------------------------- Campo de formulário ---------------------------------------- */
+
+interface FieldProps extends TextInputProps {
+  label: string;
+  required?: boolean;
+  error?: string;
+  inputRef?: Ref<TextInputHandle>;
+}
+
+function Field({ label, required = false, error, inputRef, editable = true, style, ...inputProps }: FieldProps) {
+  return (
+    <View style={styles.field}>
+      <Text style={styles.fieldLabel}>
+        {label}
+        {required ? <Text style={styles.requiredMark}> *</Text> : null}
+      </Text>
+      <TextInput
+        ref={inputRef}
+        editable={editable}
+        placeholderTextColor={colors.textMuted}
+        accessibilityLabel={label}
+        style={[styles.input, !editable && styles.inputDisabled, error ? styles.inputError : null, style]}
+        {...inputProps}
+      />
+      {error ? <Text style={styles.errorText}>{error}</Text> : null}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: colors.background,
+  },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.border,
+  },
+  backButton: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.surface,
+  },
+  headerTitle: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: colors.text,
+  },
+  headerAction: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.primary,
+  },
+  headerSpacer: {
+    width: 40,
+  },
+  scrollContent: {
+    paddingBottom: 24,
+  },
+  section: {
+    paddingHorizontal: 16,
+    paddingTop: 24,
+    gap: 10,
+  },
+  sectionTitle: {
+    paddingHorizontal: 16,
+    paddingTop: 20,
+    paddingBottom: 4,
+    fontSize: 18,
+    fontWeight: '800',
+    color: colors.text,
+  },
+  requiredMark: {
+    color: colors.primary,
+  },
+  itemRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.border,
+  },
+  itemInfo: {
+    flex: 1,
+    gap: 2,
+  },
+  itemName: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: colors.text,
+  },
+  itemDetail: {
+    fontSize: 13,
+    lineHeight: 18,
+    color: colors.textMuted,
+  },
+  itemPrice: {
+    marginTop: 4,
+    fontSize: 14,
+    fontWeight: '600',
+    color: colors.text,
+  },
+  addMore: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+  },
+  addMoreText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.primary,
+  },
+  field: {
+    gap: 6,
+  },
+  fieldLabel: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: colors.text,
+  },
+  input: {
+    height: 48,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: colors.surface,
+    backgroundColor: colors.surface,
+    fontSize: 15,
+    color: colors.text,
+  },
+  inputDisabled: {
+    opacity: 0.5,
+  },
+  inputError: {
+    borderColor: colors.primary,
+    backgroundColor: colors.primarySoft,
+  },
+  errorText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: colors.primary,
+  },
+  twoColumns: {
+    flexDirection: 'row',
+    gap: 12,
+  },
+  columnSmall: {
+    flex: 1,
+  },
+  columnLarge: {
+    flex: 2,
+  },
+  paymentRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    padding: 14,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  paymentRowSelected: {
+    borderColor: colors.primary,
+    backgroundColor: colors.primarySoft,
+  },
+  paymentTexts: {
+    flex: 1,
+    gap: 2,
+  },
+  paymentLabel: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: colors.text,
+  },
+  paymentHint: {
+    fontSize: 13,
+    color: colors.textMuted,
+  },
+  summaryRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+  },
+  summaryLabel: {
+    fontSize: 14,
+    color: colors.textMuted,
+  },
+  summaryValue: {
+    fontSize: 14,
+    color: colors.text,
+  },
+  totalRow: {
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.border,
+  },
+  totalLabel: {
+    fontSize: 17,
+    fontWeight: '800',
+    color: colors.text,
+  },
+  totalValue: {
+    fontSize: 17,
+    fontWeight: '800',
+    color: colors.text,
+  },
+  clearOption: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    marginTop: 8,
+    padding: 14,
+    borderRadius: 12,
+    backgroundColor: colors.surface,
+  },
+  clearTexts: {
+    flex: 1,
+    gap: 2,
+  },
+  clearTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.text,
+  },
+  clearHint: {
+    fontSize: 13,
+    color: colors.textMuted,
+  },
+  footer: {
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.border,
+    backgroundColor: colors.background,
+  },
+  submitButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    height: 52,
+    paddingHorizontal: 18,
+    borderRadius: 26,
+    backgroundColor: colors.primary,
+  },
+  submitLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  submitDisabled: {
+    backgroundColor: colors.border,
+  },
+  submitPressed: {
+    opacity: 0.85,
+  },
+  submitText: {
+    fontSize: 16,
+    fontWeight: '800',
+    color: colors.background,
+  },
+  empty: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+    paddingHorizontal: 32,
+  },
+  emptyIcon: {
+    width: 88,
+    height: 88,
+    borderRadius: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.primarySoft,
+  },
+  emptyTitle: {
+    fontSize: 20,
+    fontWeight: '800',
+    color: colors.text,
+  },
+  emptyText: {
+    fontSize: 14,
+    lineHeight: 20,
+    color: colors.textMuted,
+    textAlign: 'center',
+  },
+  emptyButton: {
+    marginTop: 8,
+    paddingHorizontal: 24,
+    paddingVertical: 14,
+    borderRadius: 24,
+    backgroundColor: colors.primary,
+  },
+  emptyButtonText: {
+    fontSize: 15,
+    fontWeight: '800',
+    color: colors.background,
+  },
+});

@@ -2,22 +2,23 @@ import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useMemo, useState } from 'react';
 import {
-    Image,
-    KeyboardAvoidingView,
-    Platform,
-    Pressable,
-    ScrollView,
-    StyleSheet,
-    Text,
-    TextInput,
-    View,
+  ActivityIndicator,
+  Image,
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { QuantityStepper } from '@/components/QuantityStepper';
 import { colors } from '@/constants/theme';
 import { MAX_ITEM_QUANTITY, useCart } from '@/context/CartContext';
-import { products } from '@/data/mockData';
+import { useCatalog } from '@/hooks/useCatalog';
 import type { Product, ProductOption, ProductOptionGroup, SelectedOption } from '@/types/catalog';
 import { formatCurrency, formatPrepTime } from '@/utils/format';
 
@@ -28,13 +29,34 @@ type Selections = Record<string, string[]>;
 
 export default function ProductScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
-  const product = useMemo(() => products.find((item) => item.id === id), [id]);
+  const { getProductById, loading, hasLoaded } = useCatalog();
 
+  // Abrir o link do produto diretamente (sem passar pela Home) também dispara o carregamento.
+  if (loading && !hasLoaded) {
+    return <ProductLoading />;
+  }
+
+  const product = getProductById(id);
   if (!product) {
     return <ProductNotFound />;
   }
 
   return <ProductDetails product={product} />;
+}
+
+/* --------------------------------------------- Carregando ------------------------------------------- */
+
+function ProductLoading() {
+  const insets = useSafeAreaInsets();
+  const router = useRouter();
+
+  return (
+    <View style={styles.notFound}>
+      <BackButton onPress={() => router.back()} style={{ top: insets.top + 8 }} />
+      <ActivityIndicator size="large" color={colors.primary} />
+      <Text style={styles.notFoundText}>Carregando produto...</Text>
+    </View>
+  );
 }
 
 /* ------------------------------------------ Não encontrado ------------------------------------------ */
@@ -48,7 +70,7 @@ function ProductNotFound() {
       <BackButton onPress={() => router.back()} style={{ top: insets.top + 8 }} />
       <Ionicons name="alert-circle-outline" size={48} color={colors.textMuted} />
       <Text style={styles.notFoundTitle}>Produto não encontrado</Text>
-      <Text style={styles.notFoundText}>Ele pode ter saído do cardápio. Volte e escolha outro item.</Text>
+      <Text style={styles.notFoundText}>Ele pode ter saído do cardápio ou estar indisponível no momento. Volte e escolha outro item.</Text>
     </View>
   );
 }
@@ -136,7 +158,7 @@ function ProductDetails({ product }: { product: Product }) {
       >
         {/* Imagem grande + botão flutuante de voltar */}
         <View>
-          {imageFailed ? (
+          {imageFailed || !product.imageUrl ? (
             <View style={[styles.hero, styles.heroFallback]}>
               <Ionicons name="restaurant-outline" size={56} color={colors.textMuted} />
             </View>
