@@ -1,4 +1,4 @@
-import type { Order, PaymentMethod } from '@/types/order';
+import type { PaymentMethod, VerifiedOrder } from '@/types/order';
 import { formatCurrency } from '@/utils/format';
 
 export const paymentLabels: Record<PaymentMethod, string> = {
@@ -7,60 +7,50 @@ export const paymentLabels: Record<PaymentMethod, string> = {
   cash: 'Dinheiro',
 };
 
+/** Dados que não vêm do servidor (não envolvem valores em dinheiro do pedido). */
+export interface OrderMessageDetails {
+  customerName: string;
+  customerAddress: string;
+  paymentMethod: PaymentMethod;
+  /** Valor da nota para troco (somente dinheiro). */
+  changeFor?: number;
+}
+
 /**
- * Monta a mensagem do pedido usando a formatação do WhatsApp (*negrito*).
- * Os itens, adicionais e observações vêm exatamente como estão no carrinho.
+ * Monta a mensagem do WhatsApp usando EXCLUSIVAMENTE o pedido devolvido pelo servidor
+ * (itens, subtotal, taxa de entrega, total e código de verificação). Nenhum valor do carrinho local entra aqui.
  */
-export function buildOrderMessage(order: Order, storeName: string): string {
-  const { items, delivery, paymentMethod, changeFor, subtotal, deliveryFee, total } = order;
+export function buildOrderMessage(order: VerifiedOrder, details: OrderMessageDetails): string {
+  const itemLines = order.items.flatMap((item) => {
+    const lines = [`- ${item.quantity}x ${item.name}`];
 
-  const itemLines = items.flatMap((item) => {
-    const lines = [`▪️ ${item.quantity}x ${item.product.name} — ${formatCurrency(item.totalPrice)}`];
-
-    if (item.selectedOptions.length > 0) {
-      const options = item.selectedOptions
-        .map((option) => (option.price > 0 ? `${option.name} (+${formatCurrency(option.price)})` : option.name))
-        .join(', ');
-      lines.push(`   ➕ ${options}`);
+    if (item.options.length > 0) {
+      lines.push(`   + ${item.options.map((option) => option.name).join(', ')}`);
     }
-
     if (item.notes) {
-      lines.push(`   📝 Obs.: ${item.notes}`);
+      lines.push(`   Obs.: ${item.notes}`);
     }
 
     return lines;
   });
 
-  const addressLines = [
-    `${delivery.street}, ${delivery.number}`,
-    `Bairro: ${delivery.neighborhood}`,
-    ...(delivery.complement ? [`Complemento: ${delivery.complement}`] : []),
-  ];
-
-  const paymentLines = [`💳 *Pagamento:* ${paymentLabels[paymentMethod]}`];
-  if (paymentMethod === 'cash') {
-    paymentLines.push(
-      changeFor !== undefined ? `💵 Troco para ${formatCurrency(changeFor)}` : '💵 Não precisa de troco'
-    );
-  }
+  const paymentText =
+    details.paymentMethod === 'cash' && details.changeFor !== undefined
+      ? `${paymentLabels.cash} (troco para ${formatCurrency(details.changeFor)})`
+      : paymentLabels[details.paymentMethod];
 
   return [
-    `🍽️ *NOVO PEDIDO — ${storeName}*`,
-    '',
-    `👤 *Cliente:* ${delivery.customerName}`,
-    '',
-    '🛒 *ITENS*',
+    'Olá! Gostaria de fazer um pedido:',
     ...itemLines,
+    `Subtotal: ${formatCurrency(order.subtotal)}`,
+    `Entrega: ${formatCurrency(order.delivery_fee)}`,
+    `Total: ${formatCurrency(order.total)}`,
     '',
-    '📍 *ENTREGA*',
-    ...addressLines,
+    `Cliente: ${details.customerName}`,
+    `Endereço: ${details.customerAddress}`,
+    `Pagamento: ${paymentText}`,
     '',
-    ...paymentLines,
-    '',
-    '🧾 *RESUMO*',
-    `Subtotal: ${formatCurrency(subtotal)}`,
-    `Taxa de entrega: ${formatCurrency(deliveryFee)}`,
-    `💰 *Total: ${formatCurrency(total)}*`,
+    `Código de verificação: #${order.verification_code}`,
   ].join('\n');
 }
 

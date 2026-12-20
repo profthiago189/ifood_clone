@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
 
-import { store } from '@/data/mockData';
+import { store } from '@/constants/store';
 import type { CartItem, Product, SelectedOption } from '@/types/catalog';
 
 /** Taxa de entrega fixa, cobrada apenas quando há itens no carrinho. */
