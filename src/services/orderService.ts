@@ -1,18 +1,19 @@
 import { supabase } from '@/lib/supabase';
 import type {
-    CreateOrderInput,
-    VerifiedOrder,
-    VerifiedOrderItem,
-    VerifiedOrderOption,
+  CreateOrderInput,
+  VerifiedOrder,
+  VerifiedOrderItem,
+  VerifiedOrderOption,
 } from '@/types/order';
 
 /**
  * - `network`: sem internet / servidor inacessível (vale tentar de novo).
  * - `rejected`: o servidor recusou o pedido por uma regra de negócio (ex.: produto indisponível,
  *   pedido mínimo, opção obrigatória). A mensagem vem da própria função SQL.
+ * - `unauthenticated`: não há usuário logado (ou a sessão expirou); é preciso entrar de novo.
  * - `unexpected`: qualquer outra falha (função ausente, resposta inesperada etc.).
  */
-export type OrderErrorKind = 'network' | 'rejected' | 'unexpected';
+export type OrderErrorKind = 'network' | 'rejected' | 'unauthenticated' | 'unexpected';
 
 export class OrderError extends Error {
   readonly kind: OrderErrorKind;
@@ -33,8 +34,20 @@ const NETWORK_PATTERN = /network|fetch|timeout|timed out|offline|internet|connec
 /** SQLSTATE das exceções levantadas com `raise exception` dentro da função create_verified_order. */
 const BUSINESS_RULE_SQLSTATE = 'P0001';
 
+const UNAUTHENTICATED_MESSAGE = 'Sua sessão não está ativa. Entre na sua conta para finalizar o pedido.';
+/** SQLSTATE levantado pela função quando auth.uid() é nulo ('Usuário não autenticado'). */
+const UNAUTHENTICATED_SQLSTATE = '28000';
+
 function classifyError(error: { code?: string; message?: string }): OrderError {
   const message = error.message ?? '';
+
+  // Sem login: a função recusa (28000) ou o papel anônimo nem tem permissão de executá-la (42501).
+  if (
+    error.code === UNAUTHENTICATED_SQLSTATE ||
+    (error.code === '42501' && /create_verified_order/i.test(message))
+  ) {
+    return new OrderError('unauthenticated', UNAUTHENTICATED_MESSAGE);
+  }
 
   if (error.code === BUSINESS_RULE_SQLSTATE && message.length > 0) {
     return new OrderError('rejected', message);

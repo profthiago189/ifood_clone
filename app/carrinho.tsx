@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import { useRef, useState, type ComponentProps, type ComponentRef, type Ref } from 'react';
+import { useEffect, useRef, useState, type ComponentProps, type ComponentRef, type Ref } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -22,6 +22,7 @@ import { QuantityStepper } from '@/components/QuantityStepper';
 import { STORE_WHATSAPP_NUMBER } from '@/constants/config';
 import { store } from '@/constants/store';
 import { colors } from '@/constants/theme';
+import { useAuth } from '@/context/AuthContext';
 import { useCart } from '@/context/CartContext';
 import { useCatalog } from '@/hooks/useCatalog';
 import { useCheckout } from '@/hooks/useCheckout';
@@ -101,6 +102,7 @@ export default function CartScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const { items, subtotal, deliveryFee, total, updateQuantity, clearCart } = useCart();
+  const { user, signOut } = useAuth();
   const { isSubmitting, submitOrder } = useCheckout();
   const { refresh: refreshCatalog } = useCatalog();
 
@@ -128,6 +130,34 @@ export default function CartScreen() {
     setPaymentMethod(method);
     setErrors((current) => ({ ...current, paymentMethod: undefined, changeFor: undefined }));
     if (method !== 'cash') setChangeText('');
+  };
+
+  // Pré-preenche o nome com o informado no cadastro (o cliente ainda pode alterar).
+  useEffect(() => {
+    const registeredName = user?.user_metadata?.name;
+    if (typeof registeredName === 'string' && registeredName.trim().length > 0) {
+      setDelivery((current) =>
+        current.customerName.length > 0 ? current : { ...current, customerName: registeredName.trim() }
+      );
+    }
+  }, [user]);
+
+  /** Abre o login sem mexer no carrinho (ele fica guardado no CartContext). */
+  const goToLogin = () => {
+    router.push({ pathname: '/login', params: { reason: 'checkout' } });
+  };
+
+  const handleSignOut = () => {
+    Alert.alert('Sair da conta', 'Deseja sair da sua conta? Os itens do carrinho serão mantidos.', [
+      { text: 'Cancelar', style: 'cancel' },
+      {
+        text: 'Sair',
+        style: 'destructive',
+        onPress: () => {
+          signOut().catch(() => Alert.alert('Não foi possível sair', 'Tente novamente em instantes.'));
+        },
+      },
+    ]);
   };
 
   const handleClearCart = () => {
@@ -210,6 +240,14 @@ export default function CartScreen() {
       return;
     }
 
+    if (error.kind === 'unauthenticated') {
+      Alert.alert('Entre para continuar', error.message, [
+        { text: 'Agora não', style: 'cancel' },
+        { text: 'Entrar', onPress: goToLogin },
+      ]);
+      return;
+    }
+
     if (error.kind === 'network') {
       Alert.alert('Sem conexão', error.message);
       return;
@@ -230,6 +268,12 @@ export default function CartScreen() {
 
   const handleSubmit = async () => {
     if (isSubmitting || items.length === 0 || belowMinimum) return;
+
+    // Sem login não há pedido: vai para a tela de login (com aviso) e o carrinho continua intacto.
+    if (!user) {
+      goToLogin();
+      return;
+    }
 
     const result = validate();
     setErrors(result.errors);
@@ -355,6 +399,29 @@ export default function CartScreen() {
         {/* Dados de entrega */}
         <View onLayout={onSectionLayout('delivery')} style={styles.section}>
           <Text style={styles.sectionTitle}>Dados de entrega</Text>
+
+          {user ? (
+            <View style={styles.accountRow}>
+              <Ionicons name="person-circle-outline" size={22} color={colors.textMuted} />
+              <Text style={styles.accountText} numberOfLines={1}>
+                {user.email}
+              </Text>
+              <Pressable onPress={handleSignOut} hitSlop={8} accessibilityRole="button" accessibilityLabel="Sair da conta">
+                <Text style={styles.accountAction}>Sair</Text>
+              </Pressable>
+            </View>
+          ) : (
+            <Pressable
+              onPress={goToLogin}
+              style={styles.accountRow}
+              accessibilityRole="button"
+              accessibilityLabel="Entrar ou criar conta"
+            >
+              <Ionicons name="person-circle-outline" size={22} color={colors.primary} />
+              <Text style={styles.accountText}>Entre ou crie sua conta para finalizar o pedido</Text>
+              <Ionicons name="chevron-forward" size={18} color={colors.primary} />
+            </Pressable>
+          )}
 
           <Field
             label="Nome"
@@ -784,6 +851,25 @@ const styles = StyleSheet.create({
     fontSize: 17,
     fontWeight: '800',
     color: colors.text,
+  },
+  accountRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 12,
+    backgroundColor: colors.surface,
+  },
+  accountText: {
+    flex: 1,
+    fontSize: 14,
+    color: colors.text,
+  },
+  accountAction: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: colors.primary,
   },
   priceHint: {
     fontSize: 12,
