@@ -20,3 +20,19 @@ export function normalizeText(text: string): string {
     .toLowerCase()
     .trim();
 }
+
+/** Mantém só os dígitos de um texto. */
+export function digitsOnly(text: string): string {
+  return text.replace(/\D/g, '');
+}
+
+/** Máscara de telefone brasileiro enquanto o cliente digita: (21) 98765-4321. */
+export function formatPhoneBR(text: string): string {
+  const digits = digitsOnly(text).slice(0, 11);
+
+  if (digits.length === 0) return '';
+  if (digits.length <= 2) return `(${digits}`;
+  if (digits.length <= 6) return `(${digits.slice(0, 2)}) ${digits.slice(2)}`;
+  if (digits.length <= 10) return `(${digits.slice(0, 2)}) ${digits.slice(2, 6)}-${digits.slice(6)}`;
+  return `(${digits.slice(0, 2)}) ${digits.slice(2, 7)}-${digits.slice(7)}`;
+}
