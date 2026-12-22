@@ -1,20 +1,20 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import { useRef, useState, type ComponentProps, type ComponentRef, type Ref } from 'react';
+import { useEffect, useRef, useState, type ComponentProps, type ComponentRef, type Ref } from 'react';
 import {
-    Alert,
-    KeyboardAvoidingView,
-    Linking,
-    Platform,
-    Pressable,
-    ScrollView,
-    StyleSheet,
-    Switch,
-    Text,
-    TextInput,
-    View,
-    type LayoutChangeEvent,
-    type TextInputProps,
+  ActivityIndicator,
+  Alert,
+  KeyboardAvoidingView,
+  Linking,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+  type LayoutChangeEvent,
+  type TextInputProps,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -22,10 +22,15 @@ import { QuantityStepper } from '@/components/QuantityStepper';
 import { STORE_WHATSAPP_NUMBER } from '@/constants/config';
 import { store } from '@/constants/store';
 import { colors } from '@/constants/theme';
+import { useAuth } from '@/context/AuthContext';
 import { useCart } from '@/context/CartContext';
-import type { DeliveryInfo, PaymentMethod } from '@/types/order';
+import { useCatalog } from '@/hooks/useCatalog';
+import { useCheckout } from '@/hooks/useCheckout';
+import { OrderError } from '@/services/orderService';
+import type { CartItem } from '@/types/catalog';
+import type { CreateOrderItemInput, DeliveryInfo, PaymentMethod, VerifiedOrder } from '@/types/order';
 import { formatCurrency } from '@/utils/format';
-import { buildOrderMessage, buildWhatsAppUrl } from '@/utils/order';
+import { buildOrderMessage, buildWhatsAppUrl, type OrderMessageDetails } from '@/utils/order';
 
 type IconName = ComponentProps<typeof Ionicons>['name'];
 
@@ -65,17 +70,46 @@ function parseMoney(text: string): number {
   return cleaned === '' ? NaN : Number(cleaned);
 }
 
+/** Remove espaços extras e quebras de linha (o servidor aplica a mesma normalização). */
+function collapseSpaces(text: string): string {
+  return text.trim().replace(/\s+/g, ' ');
+}
+
+/** Ex.: "Rua das Flores, 120 - Centro (apto 301)". */
+function formatAddress(delivery: DeliveryInfo): string {
+  const main = `${collapseSpaces(delivery.street)}, ${collapseSpaces(delivery.number)} - ${collapseSpaces(delivery.neighborhood)}`;
+  const complement = collapseSpaces(delivery.complement);
+  return complement ? `${main} (${complement})` : main;
+}
+
+/**
+ * Converte o carrinho no payload da RPC: só ids e quantidades (+ ids das opções escolhidas e a observação).
+ * Preços e totais NUNCA são enviados; o servidor busca os valores reais no banco.
+ */
+function toOrderItems(items: CartItem[]): CreateOrderItemInput[] {
+  return items.map((item) => ({
+    product_id: item.product.id,
+    quantity: item.quantity,
+    options:
+      item.selectedOptions.length > 0
+        ? item.selectedOptions.map((option) => ({ group_id: option.groupId, option_id: option.optionId }))
+        : undefined,
+    notes: item.notes,
+  }));
+}
+
 export default function CartScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const { items, subtotal, deliveryFee, total, updateQuantity, clearCart } = useCart();
+  const { user, signOut } = useAuth();
+  const { isSubmitting, submitOrder } = useCheckout();
+  const { refresh: refreshCatalog } = useCatalog();
 
   const [delivery, setDelivery] = useState<DeliveryInfo>(emptyDelivery);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod | null>(null);
   const [changeText, setChangeText] = useState('');
-  const [clearAfterSend, setClearAfterSend] = useState(true);
   const [errors, setErrors] = useState<FormErrors>({});
-  const [sending, setSending] = useState(false);
 
   const scrollRef = useRef<ScrollViewHandle>(null);
   const sectionY = useRef({ delivery: 0, payment: 0 });
@@ -96,6 +130,34 @@ export default function CartScreen() {
     setPaymentMethod(method);
     setErrors((current) => ({ ...current, paymentMethod: undefined, changeFor: undefined }));
     if (method !== 'cash') setChangeText('');
+  };
+
+  // Pré-preenche o nome com o informado no cadastro (o cliente ainda pode alterar).
+  useEffect(() => {
+    const registeredName = user?.user_metadata?.name;
+    if (typeof registeredName === 'string' && registeredName.trim().length > 0) {
+      setDelivery((current) =>
+        current.customerName.length > 0 ? current : { ...current, customerName: registeredName.trim() }
+      );
+    }
+  }, [user]);
+
+  /** Abre o login sem mexer no carrinho (ele fica guardado no CartContext). */
+  const goToLogin = () => {
+    router.push({ pathname: '/login', params: { reason: 'checkout' } });
+  };
+
+  const handleSignOut = () => {
+    Alert.alert('Sair da conta', 'Deseja sair da sua conta? Os itens do carrinho serão mantidos.', [
+      { text: 'Cancelar', style: 'cancel' },
+      {
+        text: 'Sair',
+        style: 'destructive',
+        onPress: () => {
+          signOut().catch(() => Alert.alert('Não foi possível sair', 'Tente novamente em instantes.'));
+        },
+      },
+    ]);
   };
 
   const handleClearCart = () => {
@@ -130,8 +192,95 @@ export default function CartScreen() {
     return { errors: found, changeFor };
   };
 
+  /** Leva o cliente ao acompanhamento. `replace` troca o carrinho na pilha: "voltar" leva ao cardápio. */
+  const goToOrder = (orderId: string) => {
+    router.replace({ pathname: '/pedido/[id]', params: { id: orderId } });
+  };
+
+  /** Depois de abrir o WhatsApp, deixa o cliente decidir se quer limpar o carrinho. */
+  const askToClearCart = () => {
+    Alert.alert(
+      'Limpar o carrinho?',
+      'Seu pedido foi registrado. Se você já enviou a mensagem no WhatsApp, podemos limpar o carrinho. Deseja limpar agora?',
+      [
+        { text: 'Manter itens', style: 'cancel' },
+        {
+          text: 'Limpar carrinho',
+          onPress: () => {
+            clearCart();
+          },
+        },
+      ],
+      { cancelable: false }
+    );
+  };
+
+  /** Abre o WhatsApp com a mensagem montada só com os valores oficiais do servidor. */
+  const openWhatsApp = async (order: VerifiedOrder, details: OrderMessageDetails): Promise<void> => {
+    const url = buildWhatsAppUrl(STORE_WHATSAPP_NUMBER, buildOrderMessage(order, details));
+
+    try {
+      await Linking.openURL(url);
+    } catch {
+      // O pedido já foi registrado; permite tentar abrir o WhatsApp de novo sem criar outro pedido.
+      Alert.alert(
+        'Não foi possível abrir o WhatsApp',
+        `Seu pedido foi registrado com o código #${order.verification_code}, mas o WhatsApp não abriu. Verifique se ele está instalado e tente novamente.`,
+        [
+          { text: 'Fechar', style: 'cancel' },
+          { text: 'Ver pedido', onPress: () => goToOrder(order.order_id) },
+          { text: 'Tentar novamente', onPress: () => void openWhatsApp(order, details) },
+        ]
+      );
+      return;
+    }
+
+    // WhatsApp aberto com sucesso: leva o cliente ao acompanhamento e pergunta sobre o carrinho por cima da nova tela.
+    goToOrder(order.order_id);
+    askToClearCart();
+  };
+
+  const showOrderError = (error: unknown) => {
+    if (!(error instanceof OrderError)) {
+      console.warn('[carrinho] Erro inesperado ao finalizar o pedido:', error);
+      Alert.alert('Algo deu errado', 'Não foi possível finalizar o pedido agora. Tente novamente em instantes.');
+      return;
+    }
+
+    if (error.kind === 'unauthenticated') {
+      Alert.alert('Entre para continuar', error.message, [
+        { text: 'Agora não', style: 'cancel' },
+        { text: 'Entrar', onPress: goToLogin },
+      ]);
+      return;
+    }
+
+    if (error.kind === 'network') {
+      Alert.alert('Sem conexão', error.message);
+      return;
+    }
+
+    if (error.kind === 'rejected') {
+      // Provavelmente o cardápio mudou (produto pausado, preço ou opção alterados): atualiza em segundo plano.
+      void refreshCatalog();
+      Alert.alert(
+        'Não foi possível finalizar',
+        `${error.message}\n\nAtualizamos o cardápio. Revise seu carrinho e tente novamente.`
+      );
+      return;
+    }
+
+    Alert.alert('Algo deu errado', error.message);
+  };
+
   const handleSubmit = async () => {
-    if (sending || items.length === 0 || belowMinimum) return;
+    if (isSubmitting || items.length === 0 || belowMinimum) return;
+
+    // Sem login não há pedido: vai para a tela de login (com aviso) e o carrinho continua intacto.
+    if (!user) {
+      goToLogin();
+      return;
+    }
 
     const result = validate();
     setErrors(result.errors);
@@ -146,41 +295,29 @@ export default function CartScreen() {
       return;
     }
 
-    const message = buildOrderMessage(
-      {
-        items,
-        delivery: {
-          customerName: delivery.customerName.trim(),
-          street: delivery.street.trim(),
-          number: delivery.number.trim(),
-          neighborhood: delivery.neighborhood.trim(),
-          complement: delivery.complement.trim(),
-        },
-        paymentMethod,
-        changeFor: result.changeFor,
-        subtotal,
-        deliveryFee,
-        total,
-      },
-      store.name
-    );
+    const customerName = collapseSpaces(delivery.customerName);
+    const customerAddress = formatAddress(delivery);
+    const details: OrderMessageDetails = {
+      customerName,
+      customerAddress,
+      paymentMethod,
+      changeFor: result.changeFor,
+    };
 
-    setSending(true);
     try {
-      await Linking.openURL(buildWhatsAppUrl(STORE_WHATSAPP_NUMBER, message));
-
-      // Só limpa depois que o WhatsApp foi aberto com sucesso, para não perder o pedido em caso de erro.
-      if (clearAfterSend) {
-        clearCart();
-        router.navigate('/');
-      }
-    } catch {
-      Alert.alert(
-        'Não foi possível abrir o WhatsApp',
-        'Verifique se o WhatsApp está instalado e tente novamente. Seu carrinho foi mantido.'
+      await submitOrder(
+        {
+          customerName,
+          customerAddress,
+          paymentMethod,
+          changeFor: result.changeFor,
+          items: toOrderItems(items),
+        },
+        (order) => openWhatsApp(order, details)
       );
-    } finally {
-      setSending(false);
+    } catch (error) {
+      // Nenhuma abertura do WhatsApp acontece quando o servidor recusa ou a conexão falha.
+      showOrderError(error);
     }
   };
 
@@ -269,6 +406,29 @@ export default function CartScreen() {
         {/* Dados de entrega */}
         <View onLayout={onSectionLayout('delivery')} style={styles.section}>
           <Text style={styles.sectionTitle}>Dados de entrega</Text>
+
+          {user ? (
+            <View style={styles.accountRow}>
+              <Ionicons name="person-circle-outline" size={22} color={colors.textMuted} />
+              <Text style={styles.accountText} numberOfLines={1}>
+                {user.email}
+              </Text>
+              <Pressable onPress={handleSignOut} hitSlop={8} accessibilityRole="button" accessibilityLabel="Sair da conta">
+                <Text style={styles.accountAction}>Sair</Text>
+              </Pressable>
+            </View>
+          ) : (
+            <Pressable
+              onPress={goToLogin}
+              style={styles.accountRow}
+              accessibilityRole="button"
+              accessibilityLabel="Entrar ou criar conta"
+            >
+              <Ionicons name="person-circle-outline" size={22} color={colors.primary} />
+              <Text style={styles.accountText}>Entre ou crie sua conta para finalizar o pedido</Text>
+              <Ionicons name="chevron-forward" size={18} color={colors.primary} />
+            </Pressable>
+          )}
 
           <Field
             label="Nome"
@@ -415,41 +575,41 @@ export default function CartScreen() {
             </Text>
           ) : null}
 
-          <View style={styles.clearOption}>
-            <View style={styles.clearTexts}>
-              <Text style={styles.clearTitle}>Limpar carrinho após o envio</Text>
-              <Text style={styles.clearHint}>Esvazia o carrinho assim que o WhatsApp for aberto.</Text>
-            </View>
-            <Switch
-              value={clearAfterSend}
-              onValueChange={setClearAfterSend}
-              trackColor={{ false: colors.border, true: colors.primary }}
-              thumbColor={colors.background}
-              accessibilityLabel="Limpar carrinho após o envio"
-            />
-          </View>
+          <Text style={styles.priceHint}>
+            O valor final é confirmado ao finalizar, com os preços atuais do cardápio.
+          </Text>
         </View>
       </ScrollView>
+
+      {/* Bloqueia toques (formulário, quantidades e voltar) enquanto o pedido é enviado */}
+      {isSubmitting ? <View style={styles.blocker} /> : null}
 
       {/* Rodapé fixo */}
       <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, 12) }]}>
         <Pressable
           onPress={handleSubmit}
-          disabled={sending || belowMinimum}
+          disabled={isSubmitting || belowMinimum}
           accessibilityRole="button"
-          accessibilityState={{ disabled: sending || belowMinimum }}
-          accessibilityLabel={`Enviar pedido pelo WhatsApp, total ${formatCurrency(total)}`}
+          accessibilityState={{ disabled: isSubmitting || belowMinimum, busy: isSubmitting }}
+          accessibilityLabel={
+            isSubmitting ? 'Enviando pedido' : `Finalizar no WhatsApp, total estimado ${formatCurrency(total)}`
+          }
           style={({ pressed }) => [
             styles.submitButton,
-            (sending || belowMinimum) && styles.submitDisabled,
+            belowMinimum && styles.submitDisabled,
+            isSubmitting && styles.submitLoading,
             pressed && styles.submitPressed,
           ]}
         >
           <View style={styles.submitLeft}>
-            <Ionicons name="logo-whatsapp" size={22} color={colors.background} />
-            <Text style={styles.submitText}>{sending ? 'Abrindo WhatsApp...' : 'Enviar pedido'}</Text>
+            {isSubmitting ? (
+              <ActivityIndicator size="small" color={colors.background} />
+            ) : (
+              <Ionicons name="logo-whatsapp" size={22} color={colors.background} />
+            )}
+            <Text style={styles.submitText}>{isSubmitting ? 'Enviando pedido...' : 'Finalizar no WhatsApp'}</Text>
           </View>
-          <Text style={styles.submitText}>{formatCurrency(total)}</Text>
+          {isSubmitting ? null : <Text style={styles.submitText}>{formatCurrency(total)}</Text>}
         </Pressable>
       </View>
     </KeyboardAvoidingView>
@@ -699,27 +859,33 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     color: colors.text,
   },
-  clearOption: {
+  accountRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
-    marginTop: 8,
-    padding: 14,
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
     borderRadius: 12,
     backgroundColor: colors.surface,
   },
-  clearTexts: {
+  accountText: {
     flex: 1,
-    gap: 2,
-  },
-  clearTitle: {
     fontSize: 14,
-    fontWeight: '700',
     color: colors.text,
   },
-  clearHint: {
-    fontSize: 13,
+  accountAction: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: colors.primary,
+  },
+  priceHint: {
+    fontSize: 12,
+    lineHeight: 17,
     color: colors.textMuted,
+  },
+  blocker: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: 'transparent',
   },
   footer: {
     paddingHorizontal: 16,
@@ -744,6 +910,9 @@ const styles = StyleSheet.create({
   },
   submitDisabled: {
     backgroundColor: colors.border,
+  },
+  submitLoading: {
+    opacity: 0.8,
   },
   submitPressed: {
     opacity: 0.85,
