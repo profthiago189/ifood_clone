@@ -24,9 +24,11 @@ import { store } from '@/constants/store';
 import { colors } from '@/constants/theme';
 import { useAuth } from '@/context/AuthContext';
 import { useCart } from '@/context/CartContext';
+import { useAddresses } from '@/hooks/useAddresses';
 import { useCatalog } from '@/hooks/useCatalog';
 import { useCheckout } from '@/hooks/useCheckout';
 import { OrderError } from '@/services/orderService';
+import type { Address } from '@/types/address';
 import type { CartItem } from '@/types/catalog';
 import type { CreateOrderItemInput, DeliveryInfo, PaymentMethod, VerifiedOrder } from '@/types/order';
 import { formatCurrency } from '@/utils/format';
@@ -104,12 +106,17 @@ export default function CartScreen() {
   const { items, subtotal, deliveryFee, total, updateQuantity, clearCart } = useCart();
   const { user, signOut } = useAuth();
   const { isSubmitting, submitOrder } = useCheckout();
+  const { addresses, defaultAddress, loading: loadingAddresses } = useAddresses(user?.id);
   const { refresh: refreshCatalog } = useCatalog();
 
   const [delivery, setDelivery] = useState<DeliveryInfo>(emptyDelivery);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod | null>(null);
   const [changeText, setChangeText] = useState('');
   const [errors, setErrors] = useState<FormErrors>({});
+  // Endereço salvo aplicado ao formulário (null = digitado à mão ou ainda não aplicado).
+  const [selectedAddressId, setSelectedAddressId] = useState<string | null>(null);
+  // Verdadeiro quando o cliente mexeu no endereço: nunca sobrescrevemos o que ele digitou.
+  const addressTouched = useRef(false);
 
   const scrollRef = useRef<ScrollViewHandle>(null);
   const sectionY = useRef({ delivery: 0, payment: 0 });
@@ -122,6 +129,10 @@ export default function CartScreen() {
   const isCash = paymentMethod === 'cash';
 
   const updateField = (field: keyof DeliveryInfo, value: string) => {
+    if (field !== 'customerName') {
+      addressTouched.current = true;
+      setSelectedAddressId(null);
+    }
     setDelivery((current) => ({ ...current, [field]: value }));
     setErrors((current) => ({ ...current, [field]: undefined }));
   };
@@ -131,6 +142,31 @@ export default function CartScreen() {
     setErrors((current) => ({ ...current, paymentMethod: undefined, changeFor: undefined }));
     if (method !== 'cash') setChangeText('');
   };
+
+  /** Copia um endereço salvo para o formulário de entrega. */
+  const applyAddress = (address: Address) => {
+    addressTouched.current = false;
+    setSelectedAddressId(address.id);
+    setDelivery((current) => ({
+      ...current,
+      street: address.street,
+      number: address.number,
+      neighborhood: address.neighborhood,
+      complement: address.complement,
+    }));
+    setErrors((current) => ({ ...current, street: undefined, number: undefined, neighborhood: undefined }));
+  };
+
+  // Preenche sozinho com o endereço padrão (e acompanha edições feitas em "Meus endereços" ao voltar).
+  // Se o cliente já digitou algo, o que ele escreveu é respeitado.
+  useEffect(() => {
+    if (addressTouched.current) return;
+
+    const selected = selectedAddressId ? addresses.find((address) => address.id === selectedAddressId) : undefined;
+    const target = selected ?? (selectedAddressId ? undefined : defaultAddress);
+    if (target) applyAddress(target);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [addresses, defaultAddress]);
 
   // Pré-preenche o nome com o informado no cadastro (o cliente ainda pode alterar).
   useEffect(() => {
@@ -197,25 +233,7 @@ export default function CartScreen() {
     router.replace({ pathname: '/pedido/[id]', params: { id: orderId } });
   };
 
-  /** Depois de abrir o WhatsApp, deixa o cliente decidir se quer limpar o carrinho. */
-  const askToClearCart = () => {
-    Alert.alert(
-      'Limpar o carrinho?',
-      'Seu pedido foi registrado. Se você já enviou a mensagem no WhatsApp, podemos limpar o carrinho. Deseja limpar agora?',
-      [
-        { text: 'Manter itens', style: 'cancel' },
-        {
-          text: 'Limpar carrinho',
-          onPress: () => {
-            clearCart();
-          },
-        },
-      ],
-      { cancelable: false }
-    );
-  };
-
-  /** Abre o WhatsApp com a mensagem montada só com os valores oficiais do servidor. */
+  /** Abre o WhatsApp com a mensagem montada só com os valores oficiais do servidor. Se falhar, oferece tentar de novo. */
   const openWhatsApp = async (order: VerifiedOrder, details: OrderMessageDetails): Promise<void> => {
     const url = buildWhatsAppUrl(STORE_WHATSAPP_NUMBER, buildOrderMessage(order, details));
 
@@ -228,16 +246,21 @@ export default function CartScreen() {
         `Seu pedido foi registrado com o código #${order.verification_code}, mas o WhatsApp não abriu. Verifique se ele está instalado e tente novamente.`,
         [
           { text: 'Fechar', style: 'cancel' },
-          { text: 'Ver pedido', onPress: () => goToOrder(order.order_id) },
           { text: 'Tentar novamente', onPress: () => void openWhatsApp(order, details) },
         ]
       );
-      return;
     }
+  };
 
-    // WhatsApp aberto com sucesso: leva o cliente ao acompanhamento e pergunta sobre o carrinho por cima da nova tela.
+  /**
+   * Pedido registrado no servidor: leva o cliente ao acompanhamento e esvazia o carrinho. Isso acontece mesmo
+   * que o WhatsApp falhe ao abrir, porque o pedido já existe e reenviar o carrinho criaria um pedido duplicado.
+   * (A navegação vem antes da limpeza para a tela do carrinho não "piscar" vazia.)
+   */
+  const finishOrder = async (order: VerifiedOrder, details: OrderMessageDetails): Promise<void> => {
     goToOrder(order.order_id);
-    askToClearCart();
+    clearCart();
+    await openWhatsApp(order, details);
   };
 
   const showOrderError = (error: unknown) => {
@@ -313,7 +336,7 @@ export default function CartScreen() {
           changeFor: result.changeFor,
           items: toOrderItems(items),
         },
-        (order) => openWhatsApp(order, details)
+        (order) => finishOrder(order, details)
       );
     } catch (error) {
       // Nenhuma abertura do WhatsApp acontece quando o servidor recusa ou a conexão falha.
@@ -429,6 +452,57 @@ export default function CartScreen() {
               <Ionicons name="chevron-forward" size={18} color={colors.primary} />
             </Pressable>
           )}
+
+          {user && addresses.length > 0 ? (
+            <View style={styles.savedBlock}>
+              <View style={styles.savedHeader}>
+                <Text style={styles.savedLabel}>Endereços salvos</Text>
+                <Pressable
+                  onPress={() => router.push('../enderecos')}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Gerenciar endereços"
+                >
+                  <Text style={styles.savedManage}>Gerenciar</Text>
+                </Pressable>
+              </View>
+              <View style={styles.savedChips}>
+                {addresses.map((address) => {
+                  const active = address.id === selectedAddressId;
+                  return (
+                    <Pressable
+                      key={address.id}
+                      onPress={() => applyAddress(address)}
+                      accessibilityRole="radio"
+                      accessibilityState={{ checked: active }}
+                      accessibilityLabel={`Usar endereço ${address.nickname}`}
+                      style={[styles.savedChip, active && styles.savedChipActive]}
+                    >
+                      <Ionicons
+                        name={active ? 'checkmark-circle' : 'location-outline'}
+                        size={16}
+                        color={active ? colors.background : colors.textMuted}
+                      />
+                      <Text style={[styles.savedChipText, active && styles.savedChipTextActive]}>
+                        {address.nickname}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+          ) : user && !loadingAddresses ? (
+            <Pressable
+              onPress={() => router.push('../enderecos')}
+              style={styles.accountRow}
+              accessibilityRole="button"
+              accessibilityLabel="Salvar um endereço"
+            >
+              <Ionicons name="location-outline" size={22} color={colors.primary} />
+              <Text style={styles.accountText}>Salve seu endereço para preencher mais rápido nos próximos pedidos</Text>
+              <Ionicons name="chevron-forward" size={18} color={colors.primary} />
+            </Pressable>
+          ) : null}
 
           <Field
             label="Nome"
@@ -877,6 +951,52 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '800',
     color: colors.primary,
+  },
+  savedBlock: {
+    gap: 8,
+  },
+  savedHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  savedLabel: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: colors.text,
+  },
+  savedManage: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: colors.primary,
+  },
+  savedChips: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  savedChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    height: 38,
+    paddingHorizontal: 14,
+    borderRadius: 19,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.background,
+  },
+  savedChipActive: {
+    borderColor: colors.primary,
+    backgroundColor: colors.primary,
+  },
+  savedChipText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.text,
+  },
+  savedChipTextActive: {
+    color: colors.background,
   },
   priceHint: {
     fontSize: 12,

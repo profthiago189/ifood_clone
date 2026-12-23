@@ -1,42 +1,50 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import {
-    useCallback,
-    useEffect,
-    useRef,
-    useState,
-    type ComponentRef,
-    type ReactNode,
-    type Ref,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ComponentRef,
+  type ReactNode,
+  type Ref,
 } from 'react';
 import {
-    ActivityIndicator,
-    KeyboardAvoidingView,
-    Platform,
-    Pressable,
-    ScrollView,
-    StyleSheet,
-    Text,
-    TextInput,
-    View,
-    type TextInputProps,
+  ActivityIndicator,
+  Alert,
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+  type TextInputProps,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { store } from '@/constants/store';
 import { colors } from '@/constants/theme';
 import { useAuth } from '@/context/AuthContext';
+import { ACCOUNT_EXISTS_MESSAGE } from '@/utils/authErrors';
 import { digitsOnly, formatPhoneBR } from '@/utils/format';
 
 /** Tipo da instância do TextInput (nas versões recentes do RN ele não é mais uma classe). */
 type TextInputHandle = ComponentRef<typeof TextInput>;
 
-type Mode = 'signin' | 'signup';
-type FieldName = 'name' | 'phone' | 'email' | 'password';
+type Mode = 'signin' | 'signup' | 'recover';
+/** Passos da recuperação de senha: e-mail → código de 6 dígitos → nova senha. */
+type RecoverStep = 'email' | 'code' | 'password';
+
+const RESET_CODE_LENGTH = 6;
+type FieldName = 'name' | 'phone' | 'email' | 'password' | 'code';
 type FieldErrors = Partial<Record<FieldName, string>>;
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MIN_PASSWORD_LENGTH = 6;
+/** Tempo mínimo entre dois envios do código por e-mail (o Supabase também limita os envios). */
+const RESET_COOLDOWN_SECONDS = 60;
 
 interface FormValues {
   name: string;
@@ -62,9 +70,11 @@ function validate(mode: Mode, values: FormValues): FieldErrors {
   if (email.length === 0) found.email = 'Informe seu e-mail.';
   else if (!EMAIL_PATTERN.test(email)) found.email = 'Digite um e-mail válido.';
 
-  if (values.password.length === 0) found.password = 'Informe sua senha.';
-  else if (mode === 'signup' && values.password.length < MIN_PASSWORD_LENGTH) {
-    found.password = `A senha deve ter pelo menos ${MIN_PASSWORD_LENGTH} caracteres.`;
+  if (mode !== 'recover') {
+    if (values.password.length === 0) found.password = 'Informe sua senha.';
+    else if (mode === 'signup' && values.password.length < MIN_PASSWORD_LENGTH) {
+      found.password = `A senha deve ter pelo menos ${MIN_PASSWORD_LENGTH} caracteres.`;
+    }
   }
 
   return found;
@@ -74,7 +84,7 @@ export default function LoginScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const { reason } = useLocalSearchParams<{ reason?: string }>();
-  const { user, loading, signIn, signUp } = useAuth();
+  const { user, loading, signIn, signUp, resetPassword, verifyResetCode, updatePassword } = useAuth();
 
   const [mode, setMode] = useState<Mode>('signin');
   const [name, setName] = useState('');
@@ -86,13 +96,18 @@ export default function LoginScreen() {
   const [formError, setFormError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [recoverStep, setRecoverStep] = useState<RecoverStep>('email');
+  const [code, setCode] = useState('');
+  const [cooldown, setCooldown] = useState(0);
 
   const phoneRef = useRef<TextInputHandle>(null);
   const emailRef = useRef<TextInputHandle>(null);
   const passwordRef = useRef<TextInputHandle>(null);
+  const codeRef = useRef<TextInputHandle>(null);
   const hasLeft = useRef(false);
 
   const isSignUp = mode === 'signup';
+  const isRecover = mode === 'recover';
 
   /** Volta para a tela anterior (carrinho ou onde o cliente estava); sem histórico, vai para a Home. */
   const leave = useCallback(() => {
@@ -107,13 +122,44 @@ export default function LoginScreen() {
   }, [router]);
 
   // Assim que existir um usuário logado (login, cadastro sem confirmação ou sessão salva), sai da tela.
+  // Na recuperação de senha isso fica de fora: confirmar o código abre uma sessão, mas o cliente ainda
+  // precisa digitar a nova senha antes de sair.
   useEffect(() => {
-    if (!loading && user) leave();
-  }, [loading, user, leave]);
+    if (!loading && user && !isRecover) leave();
+  }, [loading, user, isRecover, leave]);
+
+  // Contagem regressiva para reenviar o código.
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const timer = setTimeout(() => setCooldown((current) => current - 1), 1000);
+    return () => clearTimeout(timer);
+  }, [cooldown]);
 
   const switchMode = (next: Mode) => {
     if (next === mode || isSubmitting) return;
     setMode(next);
+    setErrors({});
+    setFormError(null);
+    setNotice(null);
+    setRecoverStep('email');
+    setCode('');
+  };
+
+  /** Seta do topo: na recuperação volta um passo; nos demais casos fecha a tela. */
+  const handleHeaderBack = () => {
+    if (isRecover && recoverStep === 'code') {
+      backToEmailStep();
+    } else if (isRecover) {
+      switchMode('signin');
+    } else {
+      leave();
+    }
+  };
+
+  const backToEmailStep = () => {
+    if (isSubmitting) return;
+    setRecoverStep('email');
+    setCode('');
     setErrors({});
     setFormError(null);
     setNotice(null);
@@ -124,18 +170,88 @@ export default function LoginScreen() {
     setFormError(null);
   };
 
+  /** Executa uma ação com o botão em "carregando" e mostra o erro (já amigável) no banner. */
+  const runAction = async (action: () => Promise<void>) => {
+    setIsSubmitting(true);
+    try {
+      await action();
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : 'Não foi possível concluir agora. Tente novamente.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  /** Pede o e-mail com o código. O Supabase não diz se o e-mail existe, então o aviso é neutro. */
+  const sendCode = (isResend: boolean) =>
+    runAction(async () => {
+      await resetPassword(email);
+      setCooldown(RESET_COOLDOWN_SECONDS);
+      setCode('');
+      setErrors({});
+      setRecoverStep('code');
+      setNotice(
+        isResend
+          ? 'Enviamos um novo código. O anterior deixou de valer.'
+          : `Se ${email.trim().toLowerCase()} estiver cadastrado, enviamos um código de ${RESET_CODE_LENGTH} dígitos para esse e-mail. Confira também a caixa de spam.`
+      );
+    });
+
+  const handleRecoverSubmit = async () => {
+    if (recoverStep === 'email') {
+      const found = validate('recover', { name, phone, email, password });
+      setErrors(found);
+      if (Object.keys(found).length > 0) return;
+      await sendCode(false);
+      return;
+    }
+
+    if (recoverStep === 'code') {
+      if (code.length !== RESET_CODE_LENGTH) {
+        setErrors({ code: `Digite os ${RESET_CODE_LENGTH} dígitos do código.` });
+        return;
+      }
+      setErrors({});
+      await runAction(async () => {
+        await verifyResetCode(email, code);
+        // Código aceito: o cliente passa a ter uma sessão de recuperação e só falta escolher a nova senha.
+        setPassword('');
+        setShowPassword(false);
+        setRecoverStep('password');
+      });
+      return;
+    }
+
+    if (password.length < MIN_PASSWORD_LENGTH) {
+      setErrors({ password: `A senha deve ter pelo menos ${MIN_PASSWORD_LENGTH} caracteres.` });
+      return;
+    }
+    setErrors({});
+    await runAction(async () => {
+      await updatePassword(password);
+      Alert.alert('Senha alterada', 'Sua senha foi redefinida e você já está logado.');
+      leave();
+    });
+  };
+
   const handleSubmit = async () => {
-    if (isSubmitting) return;
+    if (submitDisabled) return;
+
+    setFormError(null);
+    setNotice(null);
+
+    if (isRecover) {
+      await handleRecoverSubmit();
+      return;
+    }
 
     const found = validate(mode, { name, phone, email, password });
     setErrors(found);
-    setFormError(null);
-    setNotice(null);
     if (Object.keys(found).length > 0) return;
 
-    setIsSubmitting(true);
-    try {
+    await runAction(async () => {
       if (isSignUp) {
+        // A checagem do celular (is_phone_available) acontece dentro do signUp, antes de criar a conta.
         const result = await signUp(name, digitsOnly(phone), email, password);
 
         if (result.needsEmailConfirmation) {
@@ -151,12 +267,24 @@ export default function LoginScreen() {
         await signIn(email, password);
         // A sessão é atualizada pelo AuthContext e o efeito acima fecha a tela.
       }
-    } catch (error) {
-      setFormError(error instanceof Error ? error.message : 'Não foi possível concluir agora. Tente novamente.');
-    } finally {
-      setIsSubmitting(false);
-    }
+    });
   };
+
+  // No passo do e-mail, o botão fica travado durante a contagem para não estourar o limite de envios.
+  const blockedByCooldown = isRecover && recoverStep === 'email' && cooldown > 0;
+  const submitDisabled = isSubmitting || blockedByCooldown;
+  const submitLabel = isRecover
+    ? recoverStep === 'email'
+      ? cooldown > 0
+        ? `Aguarde ${cooldown}s para reenviar`
+        : 'Enviar código'
+      : recoverStep === 'code'
+        ? 'Verificar código'
+        : 'Salvar nova senha'
+    : isSignUp
+      ? 'Criar conta'
+      : 'Entrar';
+  const accountExists = formError === ACCOUNT_EXISTS_MESSAGE;
 
   return (
     <KeyboardAvoidingView
@@ -166,7 +294,7 @@ export default function LoginScreen() {
       {/* Voltar: também serve para quem abriu a tela só para explorar */}
       <View style={styles.header}>
         <Pressable
-          onPress={leave}
+          onPress={handleHeaderBack}
           hitSlop={8}
           style={styles.backButton}
           accessibilityRole="button"
@@ -188,22 +316,56 @@ export default function LoginScreen() {
           </View>
           <Text style={styles.storeName}>{store.name}</Text>
           <Text style={styles.subtitle}>
-            {isSignUp ? 'Crie sua conta para fazer pedidos e acompanhar a entrega.' : 'Entre para finalizar e acompanhar seus pedidos.'}
+            {isRecover
+              ? recoverStep === 'email'
+                ? `Informe o e-mail da sua conta e enviaremos um código de ${RESET_CODE_LENGTH} dígitos.`
+                : recoverStep === 'code'
+                  ? `Digite o código de ${RESET_CODE_LENGTH} dígitos enviado para ${email.trim().toLowerCase()}.`
+                  : 'Código confirmado! Escolha a sua nova senha.'
+              : isSignUp
+                ? 'Crie sua conta para fazer pedidos e acompanhar a entrega.'
+                : 'Entre para finalizar e acompanhar seus pedidos.'}
           </Text>
         </View>
 
-        {reason === 'checkout' ? (
+        {reason === 'checkout' && !isRecover ? (
           <Banner icon="bag-handle-outline" text="Entre ou crie sua conta para finalizar o pedido. Seus itens continuam no carrinho." />
         ) : null}
 
         {/* Alternância Entrar / Criar conta */}
-        <View style={styles.segmented} accessibilityRole="tablist">
-          <Segment label="Entrar" active={!isSignUp} onPress={() => switchMode('signin')} />
-          <Segment label="Criar conta" active={isSignUp} onPress={() => switchMode('signup')} />
-        </View>
+        {isRecover ? (
+          <Text style={styles.recoverTitle}>Recuperar senha</Text>
+        ) : (
+          <View style={styles.segmented} accessibilityRole="tablist">
+            <Segment label="Entrar" active={!isSignUp} onPress={() => switchMode('signin')} />
+            <Segment label="Criar conta" active={isSignUp} onPress={() => switchMode('signup')} />
+          </View>
+        )}
 
         {notice ? <Banner icon="checkmark-circle-outline" text={notice} /> : null}
         {formError ? <Banner icon="alert-circle-outline" text={formError} isError /> : null}
+        {accountExists ? (
+          <View style={styles.existsActions}>
+            <Pressable
+              onPress={() => switchMode('signin')}
+              hitSlop={8}
+              style={styles.existsAction}
+              accessibilityRole="button"
+              accessibilityLabel="Fazer login"
+            >
+              <Text style={styles.existsActionText}>Fazer login</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => switchMode('recover')}
+              hitSlop={8}
+              style={styles.existsAction}
+              accessibilityRole="button"
+              accessibilityLabel="Recuperar senha"
+            >
+              <Text style={styles.existsActionText}>Recuperar senha</Text>
+            </Pressable>
+          </View>
+        ) : null}
 
         {/* Formulário */}
         <View style={styles.form}>
@@ -246,81 +408,149 @@ export default function LoginScreen() {
             </>
           ) : null}
 
-          <Input
-            label="E-mail"
-            inputRef={emailRef}
-            value={email}
-            onChangeText={(text) => {
-              setEmail(text);
-              clearFieldError('email');
-            }}
-            error={errors.email}
-            placeholder="voce@email.com"
-            keyboardType="email-address"
-            autoCapitalize="none"
-            autoCorrect={false}
-            autoComplete="email"
-            textContentType="emailAddress"
-            returnKeyType="next"
-            onSubmitEditing={() => passwordRef.current?.focus()}
-            blurOnSubmit={false}
-          />
+          {!isRecover || recoverStep === 'email' ? (
+            <Input
+              label="E-mail"
+              inputRef={emailRef}
+              value={email}
+              onChangeText={(text) => {
+                setEmail(text);
+                clearFieldError('email');
+              }}
+              error={errors.email}
+              placeholder="voce@email.com"
+              keyboardType="email-address"
+              autoCapitalize="none"
+              autoCorrect={false}
+              autoComplete="email"
+              textContentType="emailAddress"
+              returnKeyType={isRecover ? 'send' : 'next'}
+              onSubmitEditing={() => (isRecover ? handleSubmit() : passwordRef.current?.focus())}
+              blurOnSubmit={isRecover}
+            />
+          ) : null}
 
-          <Input
-            label="Senha"
-            inputRef={passwordRef}
-            value={password}
-            onChangeText={(text) => {
-              setPassword(text);
-              clearFieldError('password');
-            }}
-            error={errors.password}
-            hint={isSignUp ? `Mínimo de ${MIN_PASSWORD_LENGTH} caracteres.` : undefined}
-            placeholder="Sua senha"
-            secureTextEntry={!showPassword}
-            autoCapitalize="none"
-            autoCorrect={false}
-            autoComplete={isSignUp ? 'new-password' : 'current-password'}
-            textContentType={isSignUp ? 'newPassword' : 'password'}
-            returnKeyType="done"
-            onSubmitEditing={handleSubmit}
-            rightElement={
-              <Pressable
-                onPress={() => setShowPassword((current) => !current)}
-                hitSlop={8}
-                accessibilityRole="button"
-                accessibilityLabel={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
-              >
-                <Ionicons name={showPassword ? 'eye-off-outline' : 'eye-outline'} size={22} color={colors.textMuted} />
-              </Pressable>
-            }
-          />
+          {isRecover && recoverStep === 'code' ? (
+            <>
+              <Input
+                label={`Código de ${RESET_CODE_LENGTH} dígitos`}
+                inputRef={codeRef}
+                value={code}
+                onChangeText={(text) => {
+                  setCode(digitsOnly(text).slice(0, RESET_CODE_LENGTH));
+                  clearFieldError('code');
+                }}
+                error={errors.code}
+                hint="O código vale por tempo limitado. Veja também a caixa de spam."
+                placeholder="000000"
+                keyboardType="number-pad"
+                maxLength={RESET_CODE_LENGTH}
+                textContentType="oneTimeCode"
+                autoFocus
+                returnKeyType="done"
+                onSubmitEditing={handleSubmit}
+              />
+              <View style={styles.codeActions}>
+                <Pressable
+                  onPress={() => sendCode(true)}
+                  disabled={isSubmitting || cooldown > 0}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Reenviar código"
+                >
+                  <Text style={[styles.forgotText, (isSubmitting || cooldown > 0) && styles.linkDisabled]}>
+                    {cooldown > 0 ? `Reenviar código em ${cooldown}s` : 'Reenviar código'}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={backToEmailStep}
+                  disabled={isSubmitting}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Usar outro e-mail"
+                >
+                  <Text style={styles.forgotText}>Usar outro e-mail</Text>
+                </Pressable>
+              </View>
+            </>
+          ) : null}
+
+
+          {!isRecover || recoverStep === 'password' ? (
+            <>
+              <Input
+                label={isRecover ? 'Nova senha' : 'Senha'}
+                inputRef={passwordRef}
+                value={password}
+                onChangeText={(text) => {
+                  setPassword(text);
+                  clearFieldError('password');
+                }}
+                error={errors.password}
+                hint={isSignUp || isRecover ? `Mínimo de ${MIN_PASSWORD_LENGTH} caracteres.` : undefined}
+                placeholder={isRecover ? 'Crie uma nova senha' : 'Sua senha'}
+                secureTextEntry={!showPassword}
+                autoCapitalize="none"
+                autoCorrect={false}
+                autoComplete={isSignUp || isRecover ? 'new-password' : 'current-password'}
+                textContentType={isSignUp || isRecover ? 'newPassword' : 'password'}
+                returnKeyType="done"
+                onSubmitEditing={handleSubmit}
+                rightElement={
+                  <Pressable
+                    onPress={() => setShowPassword((current) => !current)}
+                    hitSlop={8}
+                    accessibilityRole="button"
+                    accessibilityLabel={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
+                  >
+                    <Ionicons name={showPassword ? 'eye-off-outline' : 'eye-outline'} size={22} color={colors.textMuted} />
+                  </Pressable>
+                }
+              />
+              {!isSignUp && !isRecover ? (
+                <Pressable
+                  onPress={() => switchMode('recover')}
+                  disabled={isSubmitting}
+                  hitSlop={8}
+                  style={styles.forgotLink}
+                  accessibilityRole="button"
+                  accessibilityLabel="Esqueci minha senha"
+                >
+                  <Text style={styles.forgotText}>Esqueci minha senha</Text>
+                </Pressable>
+              ) : null}
+            </>
+          ) : null}
         </View>
 
         <Pressable
           onPress={handleSubmit}
-          disabled={isSubmitting}
+          disabled={submitDisabled}
           accessibilityRole="button"
-          accessibilityState={{ disabled: isSubmitting, busy: isSubmitting }}
-          style={({ pressed }) => [styles.submitButton, isSubmitting && styles.submitLoading, pressed && styles.submitPressed]}
+          accessibilityState={{ disabled: submitDisabled, busy: isSubmitting }}
+          style={({ pressed }) => [
+            styles.submitButton,
+            (isSubmitting || blockedByCooldown) && styles.submitLoading,
+            pressed && styles.submitPressed,
+          ]}
         >
           {isSubmitting ? (
             <ActivityIndicator size="small" color={colors.background} />
           ) : (
-            <Text style={styles.submitText}>{isSignUp ? 'Criar conta' : 'Entrar'}</Text>
+            <Text style={styles.submitText}>{submitLabel}</Text>
           )}
         </Pressable>
 
         <Pressable
-          onPress={() => switchMode(isSignUp ? 'signin' : 'signup')}
+          onPress={() => switchMode(isRecover || isSignUp ? 'signin' : 'signup')}
           disabled={isSubmitting}
           hitSlop={8}
           style={styles.switchLink}
           accessibilityRole="button"
         >
           <Text style={styles.switchText}>
-            {isSignUp ? 'Já tem uma conta? ' : 'Ainda não tem conta? '}
-            <Text style={styles.switchTextStrong}>{isSignUp ? 'Entrar' : 'Criar conta'}</Text>
+            {isRecover ? 'Lembrou da senha? ' : isSignUp ? 'Já tem uma conta? ' : 'Ainda não tem conta? '}
+            <Text style={styles.switchTextStrong}>{isRecover || isSignUp ? 'Entrar' : 'Criar conta'}</Text>
           </Text>
         </Pressable>
       </ScrollView>
@@ -534,6 +764,41 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '800',
     color: colors.background,
+  },
+  recoverTitle: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: colors.text,
+  },
+  forgotLink: {
+    alignSelf: 'flex-end',
+    marginTop: -4,
+  },
+  forgotText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.primary,
+  },
+  codeActions: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    paddingHorizontal: 4,
+  },
+  linkDisabled: {
+    color: colors.textMuted,
+  },
+  existsActions: {
+    flexDirection: 'row',
+    gap: 20,
+    paddingHorizontal: 4,
+  },
+  existsAction: {
+    paddingVertical: 2,
+  },
+  existsActionText: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: colors.primary,
   },
   switchLink: {
     alignItems: 'center',

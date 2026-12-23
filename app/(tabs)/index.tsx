@@ -19,15 +19,18 @@ import { ALL_CATEGORIES_ID, CategoryList } from '@/components/CategoryList';
 import { ProductCard } from '@/components/ProductCard';
 import { store } from '@/constants/store';
 import { colors } from '@/constants/theme';
+import { useAuth } from '@/context/AuthContext';
 import { useCart } from '@/context/CartContext';
 import { useCatalog } from '@/hooks/useCatalog';
 import type { Product } from '@/types/catalog';
 import { formatCurrency, formatPrepTime, normalizeText } from '@/utils/format';
+import { getInitial } from '@/utils/support';
 
 export default function HomeScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
-  const { totalItems } = useCart();
+  const { totalItems, subtotal } = useCart();
+  const { user } = useAuth();
   const { categories, products, loading, refreshing, error, hasLoaded, refresh, retry } = useCatalog();
 
   const [query, setQuery] = useState('');
@@ -86,7 +89,7 @@ export default function HomeScreen() {
 
   return (
     <View style={[styles.container, { paddingTop: insets.top }]}>
-      {/* Cabeçalho da loja + carrinho */}
+      {/* Cabeçalho da loja + minha conta */}
       <View style={styles.header}>
         <View style={styles.logo}>
           <Ionicons name="storefront" size={22} color={colors.background} />
@@ -107,16 +110,16 @@ export default function HomeScreen() {
         </View>
 
         <Pressable
-          onPress={() => router.push('/carrinho')}
+          onPress={() => router.push('/conta')}
           hitSlop={8}
-          style={styles.cartButton}
+          style={styles.accountButton}
           accessibilityRole="button"
-          accessibilityLabel={`Abrir carrinho, ${totalItems} ${totalItems === 1 ? 'item' : 'itens'}`}
+          accessibilityLabel={user ? 'Abrir minha conta' : 'Abrir minha conta, você não está logado'}
         >
-          <Ionicons name="bag-outline" size={26} color={colors.text} />
-          {totalItems > 0 ? (
-            <View style={styles.cartBadge}>
-              <Text style={styles.cartBadgeText}>{totalItems > 9 ? '9+' : totalItems}</Text>
+          <Ionicons name="person-circle-outline" size={32} color={colors.text} />
+          {user ? (
+            <View style={styles.accountBadge}>
+              <Text style={styles.accountBadgeText}>{getInitial(user)}</Text>
             </View>
           ) : null}
         </Pressable>
@@ -182,7 +185,7 @@ export default function HomeScreen() {
           }
           contentContainerStyle={[
             filteredProducts.length === 0 ? styles.emptyContainer : undefined,
-            { paddingBottom: 24 },
+            { paddingBottom: totalItems > 0 ? 96 : 24 },
           ]}
           ListHeaderComponent={
             <>
@@ -242,6 +245,24 @@ export default function HomeScreen() {
           }
         />
       )}
+
+      {/* Barra flutuante do carrinho: sempre à mão quando há itens */}
+      {totalItems > 0 ? (
+        <Pressable
+          onPress={() => router.push('/carrinho')}
+          style={({ pressed }) => [styles.cartBar, pressed && styles.cartBarPressed]}
+          accessibilityRole="button"
+          accessibilityLabel={`Ver carrinho, ${totalItems} ${totalItems === 1 ? 'item' : 'itens'}, ${formatCurrency(subtotal)}`}
+        >
+          <View style={styles.cartBarLeft}>
+            <View style={styles.cartBarCount}>
+              <Text style={styles.cartBarCountText}>{totalItems > 99 ? '99+' : totalItems}</Text>
+            </View>
+            <Text style={styles.cartBarText}>Ver carrinho</Text>
+          </View>
+          <Text style={styles.cartBarText}>{formatCurrency(subtotal)}</Text>
+        </Pressable>
+      ) : null}
     </View>
   );
 }
@@ -293,19 +314,19 @@ const styles = StyleSheet.create({
     fontSize: 13,
     color: colors.textMuted,
   },
-  cartButton: {
+  accountButton: {
     width: 44,
     height: 44,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  cartBadge: {
+  accountBadge: {
     position: 'absolute',
-    top: 2,
-    right: 0,
+    top: 4,
+    right: 2,
     minWidth: 18,
     height: 18,
-    paddingHorizontal: 4,
+    paddingHorizontal: 3,
     borderRadius: 9,
     alignItems: 'center',
     justifyContent: 'center',
@@ -313,8 +334,53 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     borderColor: colors.background,
   },
-  cartBadgeText: {
+  accountBadgeText: {
     fontSize: 10,
+    fontWeight: '800',
+    color: colors.background,
+  },
+  cartBar: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    bottom: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    height: 52,
+    paddingHorizontal: 16,
+    borderRadius: 26,
+    backgroundColor: colors.primary,
+    shadowColor: '#000000',
+    shadowOpacity: 0.2,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 6,
+  },
+  cartBarPressed: {
+    opacity: 0.88,
+  },
+  cartBarLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  cartBarCount: {
+    minWidth: 26,
+    height: 26,
+    paddingHorizontal: 6,
+    borderRadius: 13,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.background,
+  },
+  cartBarCountText: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: colors.primary,
+  },
+  cartBarText: {
+    fontSize: 16,
     fontWeight: '800',
     color: colors.background,
   },

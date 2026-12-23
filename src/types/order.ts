@@ -97,3 +97,12 @@ export interface OrderRecord {
   created_at: string;
   updated_at: string;
 }
+
+/** Dados enxutos de um pedido para listas e para o card de "pedido em aberto". */
+export interface OrderSummary {
+  id: string;
+  verification_code: string;
+  status: OrderStatus;
+  total: number;
+  created_at: string;
+}

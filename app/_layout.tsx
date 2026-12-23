@@ -15,6 +15,9 @@ export default function RootLayout() {
           <Stack.Screen name="carrinho" options={{ animation: 'slide_from_right' }} />
           <Stack.Screen name="login" options={{ animation: 'slide_from_bottom' }} />
           <Stack.Screen name="pedido/[id]" options={{ animation: 'slide_from_right' }} />
+          <Stack.Screen name="conta" options={{ animation: 'slide_from_right' }} />
+          <Stack.Screen name="pedidos" options={{ animation: 'slide_from_right' }} />
+          <Stack.Screen name="enderecos" options={{ animation: 'slide_from_right' }} />
         </Stack>
       </CartProvider>
     </AuthProvider>

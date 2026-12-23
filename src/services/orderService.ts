@@ -3,6 +3,7 @@ import type {
   CreateOrderInput,
   OrderRecord,
   OrderStatus,
+  OrderSummary,
   PaymentMethod,
   VerifiedOrder,
   VerifiedOrderItem,
@@ -284,4 +285,82 @@ export async function fetchOrderById(orderId: string): Promise<OrderRecord | nul
     throw new OrderError('unexpected', UNEXPECTED_MESSAGE);
   }
   return record;
+}
+
+/* ------------------------------ Conta: pedido em aberto e histórico ------------------------------ */
+
+const SUMMARY_COLUMNS = 'id, verification_code, status, total, created_at';
+
+function parseOrderSummary(raw: unknown): OrderSummary | null {
+  if (!isRecord(raw)) return null;
+  const total = toNumber(raw.total);
+
+  if (
+    typeof raw.id !== 'string' ||
+    typeof raw.verification_code !== 'string' ||
+    typeof raw.created_at !== 'string' ||
+    !isOrderStatus(raw.status) ||
+    total === null
+  ) {
+    return null;
+  }
+
+  return {
+    id: raw.id,
+    verification_code: raw.verification_code,
+    status: raw.status,
+    total,
+    created_at: raw.created_at,
+  };
+}
+
+function rethrowAsOrderError(error: unknown): never {
+  if (error instanceof OrderError) throw error;
+  const message = error instanceof Error ? error.message : '';
+  throw NETWORK_PATTERN.test(message)
+    ? new OrderError('network', NETWORK_MESSAGE)
+    : new OrderError('unexpected', UNEXPECTED_MESSAGE);
+}
+
+/**
+ * Pedido mais recente do cliente que ainda está em aberto (status diferente de 'concluido' e 'cancelado').
+ * Retorna null se não houver nenhum.
+ */
+export async function fetchOpenOrder(userId: string): Promise<OrderSummary | null> {
+  try {
+    const { data, error } = await supabase
+      .from('orders')
+      .select(SUMMARY_COLUMNS)
+      .eq('user_id', userId)
+      .not('status', 'in', '(concluido,cancelado)')
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (error) throw classifyError(error);
+    return data ? parseOrderSummary(data) : null;
+  } catch (error) {
+    return rethrowAsOrderError(error);
+  }
+}
+
+/** Histórico do cliente, do pedido mais recente para o mais antigo. */
+export async function fetchOrderHistory(userId: string, limit = 50): Promise<OrderSummary[]> {
+  try {
+    const { data, error } = await supabase
+      .from('orders')
+      .select(SUMMARY_COLUMNS)
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false })
+      .limit(limit);
+
+    if (error) throw classifyError(error);
+
+    return (data ?? []).flatMap((row) => {
+      const summary = parseOrderSummary(row);
+      return summary ? [summary] : [];
+    });
+  } catch (error) {
+    return rethrowAsOrderError(error);
+  }
 }
